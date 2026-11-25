@@ -15,7 +15,7 @@ msieve
 built
 .build_config
 .r2_credentials
-msieve.dat
+*.dat
 msieve.dat.*
 msieve.fb
 msieve.log
@@ -29,3 +29,6 @@ bench/
 *_embed.c
 msieve_bin2c
 msieve_bin2c.exe
+__pycache__/
+la_defaults.txt
+la_defaults.txt.prev

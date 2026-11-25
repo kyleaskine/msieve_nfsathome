@@ -21,9 +21,27 @@
 #   -W SECS   warmup per run (default 30)
 #   -g N      GPU index (default 0)
 #   -t N      msieve threads (default 8)
-#   -o DIR    work directory (default bench/tune-<host>-<stamp>)
+#   -o DIR    work directory (default bench/tune-<host>-<stamp>); in an
+#             existing one the tune adds rows to its results.tsv and
+#             appends to its environment.txt, and the follow-ups and
+#             reruns only look at the new rows
 #   -B DIR    use DIR/v<VBITS>/msieve instead of building
 #   -k        keep the generated matrices
+#   -m PCT    rerun close results (default 3; 0 = never): after each size,
+#             every setting within PCT% of the fastest there, overall or
+#             at its VBITS, runs once more if another is that close too
+#   -P        no row16/host_check follow-ups
+#   -r DIR    only rewrite DIR/report.txt and DIR/la_defaults.txt from
+#             DIR/results.tsv (an earlier or interrupted tune), then exit;
+#             installs la_defaults.txt only with -L
+#   -L DIR    install la_defaults.txt in DIR, next to the msieve built
+#             there (default: this source tree; "none" to skip)
+#
+# Follow-ups: at each size and VBITS where a setting streamed, the fastest
+# one that streamed is run again with row16=1, then the faster of those two
+# with host_check=1 (those two only pay once the matrix streams). Where every
+# setting was NOFIT, single_copy=1 col24=1 row16=1 host_check=1 is tried
+# once: host_check frees a vector, which can leave room to stream.
 #
 # Sizes that need more RAM or disk than is available are skipped, and a
 # run whose matrix cannot fit on the card even when streamed is stopped and
@@ -39,7 +57,18 @@
 # any cgroup (container) memory limit.
 #
 # Example: tools/tune_la.sh -s "7 14" -v 128 -T 60
-# Results: DIR/results.tsv (one row per run) and DIR/report.txt. Each run
+# Results: DIR/results.tsv (one row per run), DIR/report.txt and
+# DIR/la_defaults.txt (tools/tune_report.py, which needs python3). The
+# report averages repeated runs, picks a setting at each size and VBITS
+# (ties within 1% go to the smaller matrix), recommends one VBITS to build
+# for all sizes, and gives the settings by fit ratio: MB needed over MB
+# for sparse blocks in msieve's "GPU memory:" line with single_copy=1
+# alone, above 1 when the unpacked matrix streams. la_defaults.txt holds
+# the same choices as rules on the fit ratio. The tune installs it next to
+# ./msieve in this source tree (-L), where -nc2 reads it and uses it for the
+# storage flags not given on its command line; the file it replaces is kept
+# as la_defaults.txt.prev, and a tune where nothing ran installs nothing.
+# Each run
 # records msieve's peak resident memory and the host memory it took (the
 # largest drop in available RAM during the run, which includes pinned
 # buffers; other programs' use shows up there too). The run directories
@@ -57,6 +86,10 @@ out=""
 bindir=""
 keep=0
 extra=""
+rerun_pct=3
+followups=1
+report_only=""
+install_dir=""
 declare -A SETTING=(
     [single]="single_copy=1"
     [single-col24]="single_copy=1 col24=1"
@@ -64,7 +97,7 @@ declare -A SETTING=(
     [two-col24]="col24=1"
 )
 
-while getopts "s:v:c:A:T:W:g:t:o:B:kh" opt; do
+while getopts "s:v:c:A:T:W:g:t:o:B:km:Pr:L:h" opt; do
     case $opt in
         s) sizes=$OPTARG ;;
         v) vbits=$OPTARG ;;
@@ -78,15 +111,62 @@ while getopts "s:v:c:A:T:W:g:t:o:B:kh" opt; do
         o) out=$OPTARG ;;
         B) bindir=$(realpath -- "$OPTARG") ;;
         k) keep=1 ;;
+        m) rerun_pct=$OPTARG ;;
+        P) followups=0 ;;
+        r) report_only=$OPTARG ;;
+        L) install_dir=$OPTARG ;;
         *) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 1 ;;
     esac
 done
+repo=$(cd "$(dirname "$0")/.." && pwd)
+report_py=$repo/tools/tune_report.py
+command -v python3 > /dev/null || {
+    echo "error: the tune needs python3 for its report ($report_py)"; exit 1; }
+
+# Copy $1/la_defaults.txt to $install_dir, next to the msieve built there,
+# keeping the file it replaces as la_defaults.txt.prev. Prints what it did.
+install_defaults() {
+    local src=$1/la_defaults.txt dest vb built
+    [ -n "$install_dir" ] && [ "$install_dir" != none ] || return 0
+    dest=$install_dir/la_defaults.txt
+    # rules need a single_copy=1 run that logged its GPU memory plan
+    if ! grep -q '^rule ' "$src" 2>/dev/null; then
+        echo "la_defaults.txt has no rules (nothing ran, or no single_copy=1 run logged a GPU memory plan); not installed in $install_dir"
+        return 0
+    fi
+    [ -d "$install_dir" ] || { echo "error: cannot install la_defaults.txt: no directory $install_dir"; return 1; }
+    if [ -f "$dest" ] && ! cmp -s "$src" "$dest"; then
+        cp -p "$dest" "$dest.prev" || return 1
+        echo "kept the previous $dest as la_defaults.txt.prev"
+    fi
+    cp "$src" "$dest" || return 1
+    vb=$(awk '$1 == "recommended_vbits" { print $2 }' "$src")
+    echo "installed $dest: msieve -nc2 there uses it for the storage flags not given"
+    # the VBITS the build there was made with, from the Makefile's stamp
+    built=$(sed -n 's/.*VBITS=\([0-9]*\).*/\1/p' "$install_dir/cub/.build_config" 2>/dev/null)
+    if [ -n "$built" ] && [ "$built" != "$vb" ]; then
+        echo "note: the msieve in $install_dir was built with VBITS=$built; the tune recommends $vb:" \
+            "make clean && $(sed -n 's/^build //p' "$src")"
+    fi
+}
+
+if [ -n "$report_only" ]; then
+    [ -f "$report_only/results.tsv" ] || { echo "error: no $report_only/results.tsv"; exit 1; }
+    python3 -I "$report_py" report "$report_only" || exit 1
+    install_defaults "$report_only"
+    exit
+fi
+install_dir=${install_dir:-$repo}
+if [ "$install_dir" != none ]; then
+    [ -d "$install_dir" ] || { echo "error: -L: no directory $install_dir"; exit 1; }
+    install_dir=$(cd "$install_dir" && pwd)
+fi
+[[ $rerun_pct =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "error: -m takes a percentage"; exit 1; }
 configs="$configs$extra"
 for c in $configs; do
     [ -n "${SETTING[$c]+x}" ] || { echo "error: unknown setting $c"; exit 1; }
 done
 
-repo=$(cd "$(dirname "$0")/.." && pwd)
 profile=$repo/tools/la_profile_td110.txt
 host=$(hostname -s)
 out=${out:-$repo/bench/tune-$host-$(date +%Y%m%d-%H%M%S)}
@@ -230,6 +310,9 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# a tune run again in this directory appends, so the settings its
+# earlier rows ran with stay on record
+[ -s "$out/environment.txt" ] && printf '\nrun again in this directory:\n' >> "$out/environment.txt"
 {
     echo "host: $host"
     date
@@ -242,14 +325,21 @@ trap 'exit 143' TERM
     lscpu | grep -E 'Model name|^CPU\(s\)'
     uname -r
     echo "sizes: $sizes; VBITS: $vbits; window ${window}s, warmup ${warmup}s, -t $threads"
+    echo "reruns within ${rerun_pct}%; row16/host_check follow-ups: $([ "$followups" = 1 ] && echo yes || echo no)"
     for c in $configs; do echo "setting $c: ${SETTING[$c]:-(defaults)}"; done
-} > "$out/environment.txt" 2>&1
-cat "$out/environment.txt"
+} 2>&1 | tee -a "$out/environment.txt"
 
 # binaries
 declare -A BIN
 arch=$(nvidia-smi -i "$gpu" --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d ' .')
 [ -d /usr/lib/wsl/lib ] && export LIBRARY_PATH=/usr/lib/wsl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}
+# the builds use the files git tracks: new source files have to be added
+if [ -z "$bindir" ]; then
+    untracked=$(git -C "$repo" ls-files --others --exclude-standard -- \
+        '*.c' '*.h' '*.cu' '*.cuh' '*.cpp' 2>/dev/null | tr '\n' ' ')
+    [ -z "$untracked" ] || log "warning: not built, since git does not track them" \
+        "(git add them to include them): $untracked"
+fi
 for v in $vbits; do
     if [ -n "$bindir" ]; then
         BIN[$v]=$bindir/v$v/msieve
@@ -280,13 +370,117 @@ printf 'N %s\nSKEW 1\nR0 -2\nR1 1\nA0 %s\nA1 0\nA2 0\nA3 1\n' "$n" \
 
 results=$out/results.tsv
 if [ ! -f "$results" ]; then
-    printf "size\tncols\tweight\tvbits\tsetting\tstatus\tdims_per_sec\teta_full\tms_per_iter\tsparse_mb\tstreamed_mb\tcopied_mib_per_iter\tpeak_vram_mib\tbase_vram_mib\trun_dir\tpeak_rss_mib\thost_mem_mib\n" > "$results"
-elif ! head -1 "$results" | grep -q host_mem_mib; then
-    # from before the memory columns
-    sed -i '1s/$/\tpeak_rss_mib\thost_mem_mib/' "$results"
+    printf "size\tncols\tweight\tvbits\tsetting\tstatus\tdims_per_sec\teta_full\tms_per_iter\tsparse_mb\tstreamed_mb\tcopied_mib_per_iter\tpeak_vram_mib\tbase_vram_mib\trun_dir\tpeak_rss_mib\thost_mem_mib\tgpu_blocks_mb\tgpu_needed_mb\targs\n" > "$results"
+else
+    # from before the later columns: name them; older rows stay shorter
+    for col in peak_rss_mib host_mem_mib gpu_blocks_mb gpu_needed_mb args; do
+        head -1 "$results" | tr '\t' '\n' | grep -qxF "$col" || sed -i "1s/\$/\t$col/" "$results"
+    done
 fi
+# rows from an earlier tune in this directory, which the follow-ups and
+# reruns leave out (tune_report.py skips blank lines too)
+first_row=$(awk 'NR > 1 && /[^[:space:]]/' "$results" | wc -l)
 gthreads=$(nproc); [ "$gthreads" -gt 16 ] && gthreads=16
 pweight=$(awk 'NR == 2 { printf "%.2f", $4 / $3 }' "$profile")
+
+# Time setting $5 at VBITS $4 on size $1 ($2 columns, $3 nonzeros per
+# column) with bench_la.sh and append its row to results.tsv; $6 is a note
+# for the log. Sets the global $run, which the exit trap uses to stop this
+# run's msieve.
+run_setting() {
+    local label=$1 ncols=$2 weight=$3 v=$4 c=$5 why=${6:+ ($6)}
+    local name=$label-v$v-$c before oom0 avail0 bpid nofit noram est est_m est_s est_v
+    local mpid rss amin margin alive h a host_mem oom1 row st rate eta gblocks gneed
+    log "$label VBITS=$v $c: ${SETTING[$c]:-(defaults)}$why"
+    # run directories left by an earlier tune in this -o
+    before=$(run_dirs "$name")
+    oom0=$(oom_count) avail0=$(mem_avail)
+    (cd "$out/job" && "$repo/bench_la.sh" -d "$label" -b "${BIN[$v]}" \
+        -a "${SETTING[$c]}" -T "$window" -W "$warmup" -g "$gpu" \
+        -n "$name" -- -t "$threads") >> "$out/runs.log" 2>&1 &
+    bpid=$!
+    # with no layout that fits, msieve tries to load the whole
+    # matrix; under WDDM that pages GPU memory instead of failing.
+    # The log is checked once more after the run has ended.
+    nofit=0 noram="" est="" run="" mpid="" rss=0 amin=$avail0
+    margin=$(gpu_margin "${SETTING[$c]}")
+    while :; do
+        alive=0; kill -0 $bpid 2>/dev/null && alive=1
+        [ -n "$run" ] || run=$(run_dirs "$name" | grep -vxF -e "$before" | tail -1)
+        # peak memory: msieve's own (VmHWM), and the drop in
+        # available RAM, which also counts its pinned buffers
+        if [ -z "$mpid" ] || [ ! -d "/proc/$mpid" ]; then mpid=$(run_pids | head -1); fi
+        if [ -n "$mpid" ]; then
+            h=$(awk '/^VmHWM:/ { print int($2 / 1024) }' "/proc/$mpid/status" 2>/dev/null)
+            if [ -n "$h" ] && [ "$h" -gt "$rss" ]; then rss=$h; fi
+        fi
+        a=$(mem_avail)
+        if [ "$a" -lt "$amin" ]; then amin=$a; fi
+        if [ -n "$run" ] && grep -qs 'cannot stream the matrix' "$out/job/$run/msieve.log"; then
+            nofit=1
+            stop_run KILL
+            break
+        fi
+        # once msieve has planned its GPU layout, and before it
+        # pins the streamed blocks, stop a run whose peak would not
+        # fit in the RAM that was available when it started, with
+        # 2 GB to spare (the drop in available RAM ran up to 1.2 GB
+        # above the estimate in calibration)
+        if [ -z "$est" ] && [ -n "$run" ]; then
+            read -r est est_m est_s est_v <<< \
+                "$(ram_estimate "$out/job/$run/msieve.log" "$v" "$margin")"
+            if [ -n "$est" ] && [ $(( est + 2048 )) -gt "$avail0" ]; then
+                # a layout that cannot fit on the card at all is NOFIT
+                sleep 1
+                if grep -qs 'cannot stream the matrix' "$out/job/$run/msieve.log"; then
+                    nofit=1
+                else
+                    noram="needs ~$est MB at its peak (matrix $est_m, streamed blocks $est_s, vectors $est_v), $avail0 MB available"
+                fi
+                stop_run KILL
+                break
+            fi
+        fi
+        [ $alive = 1 ] || break
+        sleep 1
+    done
+    wait $bpid
+    host_mem=$(( avail0 - amin ))
+    [ "$host_mem" -ge 0 ] || host_mem=0
+    oom1=$(oom_count)
+    # this run's row, matched by name and run directory
+    row=""
+    [ -n "$run" ] && row=$(awk -F'\t' -v n="$name" -v d="$run" '$2 == n && $13 == d' \
+        "$out/job/bench/results.tsv" 2>/dev/null | tail -1)
+    [ -n "$row" ] ||
+        row=$(printf 'x\t%s\tx\tx\tFAIL\t-\t-\t-\t-\t-\t-\tx\t%s\t-\t-' "$name" "${run:--}")
+    st=$(printf '%s\n' "$row" | cut -f5)
+    [ "$nofit" = 1 ] && st=NOFIT
+    if [ -n "$noram" ]; then
+        log "  stopped before pinning host memory: $noram"
+        st=NORAM
+    fi
+    # killed for lack of host memory (by the kernel, not this script)
+    if [ -n "$oom0" ] && [ -n "$oom1" ] && [ "$oom1" -gt "$oom0" ]; then
+        log "  the kernel killed $(( oom1 - oom0 )) process(es) for lack of memory during this run"
+        [ "$st" = FAIL ] && st=NORAM
+    fi
+    # msieve's GPU memory plan: MB for the sparse blocks, MB they need
+    gblocks=- gneed=-
+    if [ -n "$run" ]; then
+        read -r h a <<< "$(sed -n 's/.*GPU memory: .* MB for vectors, \([0-9]*\) MB for sparse matrix blocks (\([0-9]*\) MB needed).*/\1 \2/p' \
+            "$out/job/$run/msieve.log" 2>/dev/null | head -1)"
+        [ -n "$a" ] && gblocks=$h gneed=$a
+    fi
+    printf '%s\n' "$row" | awk -F'\t' -v OFS='\t' -v lab="$label" -v nc="$ncols" \
+        -v w="$weight" -v vb="$v" -v c="$c" -v st="$st" -v base="$out/job/" \
+        -v rss="$rss" -v hm="$host_mem" -v gb="$gblocks" -v gn="$gneed" \
+        -v args="${SETTING[$c]}" '
+        { print lab, nc, w, vb, c, st, $6, $7, $8, $9, $14, $15, $10, $11,
+                ($13 == "-" ? "-" : base $13), (rss > 0 ? rss : "-"), hm, gb, gn, args }' >> "$results"
+    rate=$(printf '%s\n' "$row" | cut -f6); eta=$(printf '%s\n' "$row" | cut -f7)
+    log "  $st: $rate dims/s, full run $eta, host memory ~$host_mem MB (msieve resident $rss MB${est:+, estimated $est MB})"
+}
 
 for spec in $sizes; do
     m=${spec%@*}
@@ -316,121 +510,46 @@ for spec in $sizes; do
     if [ -n "$reason" ]; then
         log "skipping $label: $reason"
         for v in $vbits; do for c in $configs; do
-            printf "%s\t%s\t%s\t%s\t%s\tSKIP\t-\t-\t-\t-\t-\t-\t-\t-\t%s\t-\t-\n" "$label" "$ncols" "$weight" "$v" "$c" "$reason" >> "$results"
+            printf "%s\t%s\t%s\t%s\t%s\tSKIP\t-\t-\t-\t-\t-\t-\t-\t-\t%s\t-\t-\t-\t-\t%s\n" "$label" "$ncols" "$weight" "$v" "$c" "$reason" "${SETTING[$c]}" >> "$results"
         done; done
         continue
     fi
     cur_mat=$mat
     for v in $vbits; do
         for c in $configs; do
-            name=$label-v$v-$c
-            log "$label VBITS=$v $c: ${SETTING[$c]:-(defaults)}"
-            # run directories left by an earlier tune in this -o
-            before=$(run_dirs "$name")
-            oom0=$(oom_count) avail0=$(mem_avail)
-            (cd "$out/job" && "$repo/bench_la.sh" -d "$label" -b "${BIN[$v]}" \
-                -a "${SETTING[$c]}" -T "$window" -W "$warmup" -g "$gpu" \
-                -n "$name" -- -t "$threads") >> "$out/runs.log" 2>&1 &
-            bpid=$!
-            # with no layout that fits, msieve tries to load the whole
-            # matrix; under WDDM that pages GPU memory instead of failing.
-            # The log is checked once more after the run has ended.
-            nofit=0 noram="" est="" run="" mpid="" rss=0 amin=$avail0
-            margin=$(gpu_margin "${SETTING[$c]}")
-            while :; do
-                alive=0; kill -0 $bpid 2>/dev/null && alive=1
-                [ -n "$run" ] || run=$(run_dirs "$name" | grep -vxF -e "$before" | tail -1)
-                # peak memory: msieve's own (VmHWM), and the drop in
-                # available RAM, which also counts its pinned buffers
-                if [ -z "$mpid" ] || [ ! -d "/proc/$mpid" ]; then mpid=$(run_pids | head -1); fi
-                if [ -n "$mpid" ]; then
-                    h=$(awk '/^VmHWM:/ { print int($2 / 1024) }' "/proc/$mpid/status" 2>/dev/null)
-                    if [ -n "$h" ] && [ "$h" -gt "$rss" ]; then rss=$h; fi
-                fi
-                a=$(mem_avail)
-                if [ "$a" -lt "$amin" ]; then amin=$a; fi
-                if [ -n "$run" ] && grep -qs 'cannot stream the matrix' "$out/job/$run/msieve.log"; then
-                    nofit=1
-                    stop_run KILL
-                    break
-                fi
-                # once msieve has planned its GPU layout, and before it
-                # pins the streamed blocks, stop a run whose peak would not
-                # fit in the RAM that was available when it started, with
-                # 2 GB to spare (the drop in available RAM ran up to 1.2 GB
-                # above the estimate in calibration)
-                if [ -z "$est" ] && [ -n "$run" ]; then
-                    read -r est est_m est_s est_v <<< \
-                        "$(ram_estimate "$out/job/$run/msieve.log" "$v" "$margin")"
-                    if [ -n "$est" ] && [ $(( est + 2048 )) -gt "$avail0" ]; then
-                        # a layout that cannot fit on the card at all is NOFIT
-                        sleep 1
-                        if grep -qs 'cannot stream the matrix' "$out/job/$run/msieve.log"; then
-                            nofit=1
-                        else
-                            noram="needs ~$est MB at its peak (matrix $est_m, streamed blocks $est_s, vectors $est_v), $avail0 MB available"
-                        fi
-                        stop_run KILL
-                        break
-                    fi
-                fi
-                [ $alive = 1 ] || break
-                sleep 1
-            done
-            wait $bpid
-            host_mem=$(( avail0 - amin ))
-            [ "$host_mem" -ge 0 ] || host_mem=0
-            oom1=$(oom_count)
-            # this run's row, matched by name and run directory
-            row=""
-            [ -n "$run" ] && row=$(awk -F'\t' -v n="$name" -v d="$run" '$2 == n && $13 == d' \
-                "$out/job/bench/results.tsv" 2>/dev/null | tail -1)
-            [ -n "$row" ] ||
-                row=$(printf 'x\t%s\tx\tx\tFAIL\t-\t-\t-\t-\t-\t-\tx\t%s\t-\t-' "$name" "${run:--}")
-            st=$(printf '%s\n' "$row" | cut -f5)
-            [ "$nofit" = 1 ] && st=NOFIT
-            if [ -n "$noram" ]; then
-                log "  stopped before pinning host memory: $noram"
-                st=NORAM
-            fi
-            # killed for lack of host memory (by the kernel, not this script)
-            if [ -n "$oom0" ] && [ -n "$oom1" ] && [ "$oom1" -gt "$oom0" ]; then
-                log "  the kernel killed $(( oom1 - oom0 )) process(es) for lack of memory during this run"
-                [ "$st" = FAIL ] && st=NORAM
-            fi
-            printf '%s\n' "$row" | awk -F'\t' -v OFS='\t' -v lab="$label" -v nc="$ncols" \
-                -v w="$weight" -v vb="$v" -v c="$c" -v st="$st" -v base="$out/job/" \
-                -v rss="$rss" -v hm="$host_mem" '
-                { print lab, nc, w, vb, c, st, $6, $7, $8, $9, $14, $15, $10, $11,
-                        ($13 == "-" ? "-" : base $13), (rss > 0 ? rss : "-"), hm }' >> "$results"
-            rate=$(printf '%s\n' "$row" | cut -f6); eta=$(printf '%s\n' "$row" | cut -f7)
-            log "  $st: $rate dims/s, full run $eta, host memory ~$host_mem MB (msieve resident $rss MB${est:+, estimated $est MB})"
+            run_setting "$label" "$ncols" "$weight" "$v" "$c"
+        done
+        # the fastest setting that streamed with row16, then the faster
+        # of those two with host_check (tools/tune_report.py followup)
+        [ "$followups" = 1 ] || continue
+        for step in 1 2; do
+            f=$(python3 -I "$report_py" followup "$out" "$label" "$v" "$first_row") || break
+            [ -n "$f" ] || break
+            SETTING[${f%%$'\t'*}]=${f#*$'\t'}
+            run_setting "$label" "$ncols" "$weight" "$v" "${f%%$'\t'*}" follow-up
         done
     done
+    # a second run of the results close to the fastest, while the matrix
+    # is still here (tools/tune_report.py repeats)
+    if awk -v p="$rerun_pct" 'BEGIN { exit !(p > 0) }'; then
+        mapfile -t again < <(python3 -I "$report_py" repeats "$out" "$label" "$rerun_pct" "$first_row")
+        for line in "${again[@]}"; do
+            # all from this tune, so already defined here
+            IFS=$'\t' read -r v c _ <<< "$line"
+            [ -n "$c" ] && [ -n "${SETTING[$c]+x}" ] && [ -n "${BIN[$v]+x}" ] || continue
+            run_setting "$label" "$ncols" "$weight" "$v" "$c" "rerun, within ${rerun_pct}% of the fastest"
+        done
+    fi
     [ "$keep" = 1 ] || rm -f "$mat"
     cur_mat=""
 done
 
-# report: per size, every run sorted by speed
-{
-    cat "$out/environment.txt"
-    echo
-    awk -F'\t' 'NR > 1 {
-        key = $1; if (!(key in seen)) { seen[key] = 1; order[++n] = key }
-        line[key] = line[key] sprintf("%s\t%s\t%s\t%s\t%s\t%s\n", $7 == "-" ? 0 : $7, $4, $5, $6, $8,
-                                      $17 == "" ? "-" : $17)
-    } END {
-        for (i = 1; i <= n; i++) {
-            printf "size %s\n", order[i]
-            fflush()
-            cmd = "sort -t\"\t\" -k1,1gr"
-            printf "%s", line[order[i]] | cmd
-            close(cmd)
-        }
-    }' "$results" | awk -F'\t' '/^size/ { print; best = ""; next }
-        { if (best == "" && $1 > 0) { best = $1; mark = " <- best" } else mark = ""
-          printf "  VBITS %-4s %-14s %-5s %9s dims/s  full run %-7s host RAM %6s MB%s\n", $2, $3, $4,
-                 ($1 > 0 ? $1 : "-"), $5, $6, mark }'
-} > "$out/report.txt"
-log "done; report in $out/report.txt"
-cat "$out/report.txt"
+# report.txt and la_defaults.txt
+if python3 -I "$report_py" report "$out" > /dev/null; then
+    log "done; report in $out/report.txt, settings for msieve in $out/la_defaults.txt"
+    while IFS= read -r line; do log "$line"; done < <(install_defaults "$out")
+    cat "$out/report.txt"
+else
+    log "the report failed; results are in $results (rerun it with -r $out)"
+    exit 1
+fi

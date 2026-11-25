@@ -589,7 +589,12 @@ constants-level (5-20%).
 
 ## Cross-Card Validation Protocol
 
-`vbits_block_sweep.sh` packages the benchmark for other GPUs: copy
+(2026-11-23: `vbits_block_sweep.sh` has been removed; `git show
+45c23cf:vbits_block_sweep.sh` recovers it. To compare another card now,
+run `tools/tune_la.sh`, which needs no job files and writes `report.txt`
+and `la_defaults.txt`; see CLAUDE.md.)
+
+`vbits_block_sweep.sh` packaged the benchmark for other GPUs: copy
 msieve.dat.mat + msieve.fb + worktodo.ini from the reference C168 job,
 run `./vbits_block_sweep.sh <sm>`, return bench_results.tar.gz.
 

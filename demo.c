@@ -195,6 +195,11 @@ void print_usage(char *progname) {
 		 "                    where possible (32-bit fallback)\n"
 		 "   row16=1          compress CSR row pointers with 16-bit\n"
 		 "                    offsets (32-bit fallback for dense groups)\n"
+		 "   la_defaults=FILE settings from tools/tune_la.sh for those\n"
+		 "                    of single_copy, col24, row16 and\n"
+		 "                    host_check not given (each also takes =0);\n"
+		 "                    default: la_defaults.txt next to msieve,\n"
+		 "                    la_defaults=0 to ignore it\n"
 #endif
 #ifdef HAVE_MPI
 		 "   mpi_nrows=X      use a grid with X rows\n"

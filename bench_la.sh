@@ -106,16 +106,23 @@ progress() {
         tail -1 | sed -E 's/.*completed ([0-9]+) of ([0-9]+) .*ETA *([^)]*)\).*/\1 \2 \3/'
 }
 
+# no tuned defaults (la_defaults.txt next to the binary) unless asked
+# for: a benchmark runs exactly the settings it is given
+case " $nc2_args " in
+    *" la_defaults="*) run_args="skip_matbuild=1 $nc2_args" ;;
+    *) run_args="skip_matbuild=1 la_defaults=0 $nc2_args" ;;
+esac
+
 vram_base=$(vram)
 vram_peak=${vram_base:-0}
 echo "run:     $dir"
 echo "binary:  $binary"
 echo "matrix:  $mat${cyc:+ (cycles: $cyc)}"
-echo "args:    -nc2 \"skip_matbuild=1 $nc2_args\" -g $gpu ${extra_opts[*]}"
+echo "args:    -nc2 \"$run_args\" -g $gpu ${extra_opts[*]}"
 echo "VRAM in use before start: ${vram_base:-?} MiB"
 
 "$binary" -s "$dir/msieve.dat" -l "$dir/msieve.log" -g "$gpu" \
-    "${extra_opts[@]}" -nc2 "skip_matbuild=1 $nc2_args" \
+    "${extra_opts[@]}" -nc2 "$run_args" \
     > "$dir/stdout.txt" 2> "$dir/stderr.txt" &
 pid=$!
 trap 'kill -TERM $pid 2>/dev/null; wait $pid; exit 130' INT TERM

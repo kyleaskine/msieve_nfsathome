@@ -54,7 +54,8 @@ def run(binary, prefix, restart=False, stop_on=None, extra=()):
            "-i", str(work / "worktodo.ini"), "-nf", str(work / "synthetic.fb")]
     if restart:
         cmd.append("-ncr")
-    cmd += ["-nc2", "skip_matbuild=1 dump_interval=10000000", *extra]
+    # la_defaults=0: no tuned GPU storage flags (CPU builds ignore it)
+    cmd += ["-nc2", "skip_matbuild=1 la_defaults=0 dump_interval=10000000", *extra]
     out = open(str(prefix) + ".out", "wb")
     proc = subprocess.Popen(cmd, cwd=work, stdout=out, stderr=out)
     sent = None

@@ -79,7 +79,9 @@ def run(binary, prefix, options, restart=False, dump_interval=10000000,
         command.append("-ncr")
     # The historical transpose planner needs a starting row range >= 20:
     # smaller ranges can stop growing because of its integer 5/4 scaling.
-    command += ["-nc2", f"skip_matbuild=1 block_nnz=200000 "
+    # la_defaults=0: no tuned storage flags from a la_defaults.txt next to
+    # the binary, so each case runs exactly the layout it names.
+    command += ["-nc2", f"skip_matbuild=1 la_defaults=0 block_nnz=200000 "
                 f"dump_interval={dump_interval} " + options]
     output = prefix.parent / (prefix.name + ".out")
     with output.open("wb") as stream:

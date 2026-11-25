@@ -189,6 +189,7 @@ COMMON_GPU_HDR = \
 	common/lanczos/gpu/lanczos_kernel.cu \
 	common/lanczos/gpu/lanczos_gpu.h \
 	common/lanczos/gpu/lanczos_gpu_core.h \
+	common/lanczos/gpu/la_defaults.h \
 	cub/spmv_engine.h \
 	cub/spmv_format.h
 
@@ -232,6 +233,7 @@ COMMON_SRCS = \
 	common/util.c
 
 COMMON_GPU_SRCS = \
+		common/lanczos/gpu/la_defaults.c \
 		common/lanczos/gpu/lanczos_matmul_gpu.c \
 		common/lanczos/gpu/lanczos_vv.c
 

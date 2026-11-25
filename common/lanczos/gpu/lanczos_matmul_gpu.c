@@ -13,6 +13,7 @@ $Id$
 --------------------------------------------------------------------*/
 
 #include "lanczos_gpu.h"
+#include "la_defaults.h"
 #include <spmv_format.h>
 #if !defined(WIN32) && !defined(_WIN64)
 #include <unistd.h>
@@ -959,15 +960,47 @@ static uint32 gpu_under_wddm(gpudata_t *d) {
 }
 
 /*-------------------------------------------------------------------*/
+static size_t sparse_room(msieve_obj *obj, packed_matrix_t *p,
+			size_t *free_out, size_t *vectors_out,
+			uint32 *limited) {
+
+	/* what the sparse blocks may use: the free memory now, less the
+	   vectors and dense rows (allocated later). max_gpu_mem=MB is
+	   used instead of the free memory, as the memory the matrix and
+	   vectors may take (*limited is then set) */
+
+	size_t free_mem, total_mem, vectors, dense, avail;
+	const char *tmp;
+
+	CUDA_TRY(cuMemGetInfo(&free_mem, &total_mem))
+	vectors = vector_mem_bytes(p);
+	dense = ((p->num_dense_rows + VBITS - 1) / VBITS) *
+			(size_t)p->ncols * sizeof(v_t);
+	avail = free_mem > vectors + dense ? free_mem - vectors - dense : 0;
+	*limited = 0;
+
+	if (obj->nfs_args != NULL &&
+	    (tmp = strstr(obj->nfs_args, "max_gpu_mem=")) != NULL) {
+		size_t limit = (size_t)strtoull(tmp + 12, NULL, 10) << 20;
+		avail = limit > vectors + dense ? limit - vectors - dense : 0;
+		*limited = 1;
+	}
+	*free_out = free_mem;
+	*vectors_out = vectors;
+	return avail;
+}
+
+/*-------------------------------------------------------------------*/
 static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 			block_plan_t *plan) {
 
 	uint32 i;
 	gpudata_t *d = (gpudata_t *)p->extra;
-	size_t free_mem, total_mem, vectors, dense, avail;
+	size_t free_mem, vectors, avail;
 	size_t fit_cost = 0;
 	size_t margin = gpu_under_wddm(d) ? STREAM_MARGIN_WDDM :
 						STREAM_MARGIN;
+	uint32 limited;
 	const char *tmp;
 
 	memset(plan, 0, sizeof(block_plan_t));
@@ -1025,26 +1058,14 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 		return;
 	}
 
-	/* what the sparse blocks may use: the free memory now, less the
-	   vectors and dense rows (allocated later), and when streaming,
-	   less a margin. max_gpu_mem=MB is used instead of the free
-	   memory, with no margin, as the memory the matrix and vectors
-	   may take; stream_frac=F streams at least that fraction of the
-	   sparse matrix and stream_slots=N sets the number of staging
-	   buffers */
+	/* what the sparse blocks may use (sparse_room), and when
+	   streaming, less a margin; there is no margin with max_gpu_mem.
+	   stream_frac=F streams at least that fraction of the sparse
+	   matrix and stream_slots=N sets the number of staging buffers */
 
-	CUDA_TRY(cuMemGetInfo(&free_mem, &total_mem))
-	vectors = vector_mem_bytes(p);
-	dense = ((p->num_dense_rows + VBITS - 1) / VBITS) *
-			(size_t)p->ncols * sizeof(v_t);
-	avail = free_mem > vectors + dense ? free_mem - vectors - dense : 0;
-
-	if (obj->nfs_args != NULL &&
-	    (tmp = strstr(obj->nfs_args, "max_gpu_mem=")) != NULL) {
-		size_t limit = (size_t)strtoull(tmp + 12, NULL, 10) << 20;
-		avail = limit > vectors + dense ? limit - vectors - dense : 0;
+	avail = sparse_room(obj, p, &free_mem, &vectors, &limited);
+	if (limited)
 		margin = 0;
-	}
 	plan->budget = avail > margin ? avail - margin : 0;
 
 	if (obj->nfs_args != NULL &&
@@ -1555,6 +1576,290 @@ load_spmv_engine(msieve_obj *obj, gpudata_t *d)
 
 
 /*-------------------------------------------------------------------*/
+static uint32 default_block_nnz(packed_matrix_t *p, gpudata_t *d,
+			uint32 single_copy, int *l2_bytes,
+			double *avg_col_weight, uint32 *floor_binds) {
+
+	/* the default nonzeros per matrix block (see matrix_extra_init);
+	   1.75G when there are no unpacked columns to size it from */
+
+	uint32 i;
+	uint64 total_weight = 0;
+	uint64 computed;
+
+	*floor_binds = 0;
+	if (p->unpacked_cols == NULL || p->ncols == 0)
+		return 1750000000;
+
+	CUDA_TRY(cuDeviceGetAttribute(l2_bytes,
+			CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
+			d->gpu_info->device_handle))
+
+	for (i = 0; i < p->ncols; i++)
+		total_weight += p->unpacked_cols[i].weight;
+	*avg_col_weight = (double)total_weight / p->ncols;
+
+	computed = (uint64)((double)(*l2_bytes / (single_copy ? 3 : 2)) /
+				sizeof(v_t) * *avg_col_weight);
+	if (single_copy) {
+		uint64 row_floor = MAX(16000000, 2 * (uint64)p->nrows);
+
+		if (computed < row_floor)
+			*floor_binds = 1;
+		computed = MAX(computed, row_floor);
+	}
+	else {
+		uint64 row_floor = 12 * (uint64)MAX(p->nrows, p->ncols) *
+				sizeof(v_t) / 32;
+
+		computed = MAX(computed, MAX(128000000, row_floor));
+	}
+	return (uint32)MIN(computed, (uint64)MAX_BLOCK_NNZ);
+}
+
+/*-------------------------------------------------------------------*/
+static int nc2_flag(msieve_obj *obj, const char *name) {
+
+	/* -1 if the -nc2 arguments do not set NAME, else 1 for NAME=1
+	   and 0 for NAME=0 (or any other value) */
+
+	const char *s = obj->nfs_args;
+	size_t len = strlen(name);
+
+	while (s != NULL && (s = strstr(s, name)) != NULL) {
+		if ((s == obj->nfs_args || isspace((unsigned char)s[-1]) ||
+		     s[-1] == ',') && s[len] == '=')
+			return s[len + 1] == '1';
+		s += len;
+	}
+	return -1;
+}
+
+/*-------------------------------------------------------------------*/
+static uint32 la_defaults_path(msieve_obj *obj, char *buf, size_t size) {
+
+	/* la_defaults=FILE (1), or la_defaults.txt next to the executable
+	   if there is one (2; la_defaults=1 requires it); 0 for none or
+	   la_defaults=0. Arguments end at a space or comma */
+
+	const char *tmp = obj->nfs_args == NULL ? NULL :
+			strstr(obj->nfs_args, "la_defaults=");
+	FILE *f;
+
+	if (tmp != NULL) {
+		size_t n;
+
+		tmp += 12;
+		for (n = 0; tmp[n] && !isspace((unsigned char)tmp[n]) &&
+				tmp[n] != ','; n++)
+			;
+		if (n == 0 || (n == 1 && tmp[0] == '0') ||
+		    (n == 4 && strncmp(tmp, "none", 4) == 0))
+			return 0;
+		if (n == 1 && tmp[0] == '1') {
+			if (!la_defaults_beside_exe(buf, size) ||
+			    (f = fopen(buf, "r")) == NULL) {
+				logprintf(obj, "error: la_defaults=1, but there is "
+					"no readable %s next to the executable\n",
+					LA_DEFAULTS_FILE);
+				exit(-1);
+			}
+			fclose(f);
+			return 2;
+		}
+		if (n >= size) {
+			printf("error: la_defaults path too long\n");
+			exit(-1);
+		}
+		memcpy(buf, tmp, n);
+		buf[n] = 0;
+		if ((f = fopen(buf, "r")) == NULL) {
+			logprintf(obj, "error: cannot read la_defaults file %s\n", buf);
+			exit(-1);
+		}
+		fclose(f);
+		return 1;
+	}
+	if (!la_defaults_beside_exe(buf, size) || (f = fopen(buf, "r")) == NULL)
+		return 0;
+	fclose(f);
+	return 2;
+}
+
+/*-------------------------------------------------------------------*/
+static double raw_fit_ratio(msieve_obj *obj, packed_matrix_t *p,
+			gpudata_t *d, double *needed_mb, double *room_mb) {
+
+	/* what la_defaults.txt is keyed on: MB needed for the unpacked
+	   single-copy matrix (single_copy=1 alone, at its default
+	   block_nnz) over MB for sparse matrix blocks, as plan_matrix
+	   would log them in a run with single_copy=1 alone */
+
+	block_plan_t plan;
+	uint32 i, floor_binds, limited;
+	uint32 save_single = d->single_copy;
+	uint32 save_check = d->host_check;
+	uint32 save_nnz = p->block_nnz;
+	size_t fit_cost = 0, avail, free_mem, vectors;
+	int l2_bytes = 0;
+	double avg_col_weight = 0;
+
+	memset(&plan, 0, sizeof(block_plan_t));
+	d->single_copy = 1;
+	d->host_check = 0;
+	p->block_nnz = default_block_nnz(p, d, 1, &l2_bytes,
+					&avg_col_weight, &floor_binds);
+	plan_forward_blocks(p, &plan);	/* plan.col24 = 0: uint32 columns */
+	for (i = 0; i < plan.num_blocks; i++)
+		fit_cost += plan.bytes[i] + BLOCK_ALLOC_SLACK_AVG;
+	avail = sparse_room(obj, p, &free_mem, &vectors, &limited);
+	plan_free(&plan);
+
+	d->single_copy = save_single;
+	d->host_check = save_check;
+	p->block_nnz = save_nnz;
+
+	*needed_mb = (double)fit_cost / 1048576;
+	*room_mb = (double)avail / 1048576;
+	return avail > 0 ? (double)fit_cost / avail : HUGE_VAL;
+}
+
+/*-------------------------------------------------------------------*/
+static void range_text(const la_rule_t *r, char *buf, size_t size) {
+
+	if (r->low <= 0 && r->high == HUGE_VAL)
+		snprintf(buf, size, "any fit ratio");
+	else if (r->low <= 0)
+		snprintf(buf, size, "fit ratio below %.2f", r->high);
+	else if (r->high == HUGE_VAL)
+		snprintf(buf, size, "fit ratio %.2f and up", r->low);
+	else
+		snprintf(buf, size, "fit ratio %.2f to %.2f", r->low, r->high);
+}
+
+/*-------------------------------------------------------------------*/
+static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
+			gpudata_t *d, uint32 *given_out) {
+
+	/* the storage flags (LA_*) to use. Each of single_copy, col24,
+	   row16 and host_check can be set on the command line (=1 or =0);
+	   the others come from la_defaults.txt, written by
+	   tools/tune_la.sh for this card: the rule for this matrix's fit
+	   ratio at this VBITS. bench_la.sh passes la_defaults=0, so
+	   benchmarks run exactly the settings asked for */
+
+	static const struct {
+		const char *name;
+		uint32 flag;
+	} opts[] = {
+		{ "single_copy", LA_SINGLE_COPY },
+		{ "col24", LA_COL24 },
+		{ "row16", LA_ROW16 },
+		{ "host_check", LA_HOST_CHECK },
+	};
+	uint32 i, given = 0, on = 0, kind;
+	char path[1024];
+	char text[256];
+	char gpu_name[256];
+	la_defaults_t *t;
+	const char *why = NULL;
+
+	for (i = 0; i < sizeof(opts) / sizeof(opts[0]); i++) {
+		int v = nc2_flag(obj, opts[i].name);
+		if (v >= 0) {
+			given |= opts[i].flag;
+			if (v)
+				on |= opts[i].flag;
+		}
+	}
+	*given_out = given;
+	if (given == LA_ALL_FLAGS || (kind = la_defaults_path(obj, path,
+						sizeof(path))) == 0)
+		return on;
+
+#ifdef HAVE_MPI
+	why = "not used with MPI";
+#endif
+	if (obj->nfs_args != NULL && strstr(obj->nfs_args, "use_managed=1"))
+		why = "not used with use_managed=1";
+	if (p->unpacked_cols == NULL || p->ncols == 0)
+		why = "not used without the matrix columns to plan from";
+	if (why != NULL) {
+		logprintf(obj, "la_defaults: %s %s\n", path, why);
+		return on;
+	}
+
+	/* the whole name: gpu_info_t keeps only 31 characters of it */
+
+	if (cuDeviceGetName(gpu_name, sizeof(gpu_name),
+			d->gpu_info->device_handle) != CUDA_SUCCESS) {
+		strncpy(gpu_name, d->gpu_info->name, sizeof(gpu_name) - 1);
+		gpu_name[sizeof(gpu_name) - 1] = 0;
+	}
+	t = (la_defaults_t *)xmalloc(sizeof(la_defaults_t));
+	if (la_defaults_read(t, path, gpu_name, VBITS) != 0) {
+		logprintf(obj, "la_defaults: %s; not used\n", t->why);
+	}
+	else {
+		double needed, room;
+		double ratio = raw_fit_ratio(obj, p, d, &needed, &room);
+		int k = la_defaults_pick(t, ratio);
+		uint32 tuned;
+
+		logprintf(obj, "la_defaults: fit ratio %.2f (%.0f MB needed "
+			"for the unpacked single-copy matrix, %.0f MB for "
+			"sparse matrix blocks)\n", ratio, needed, room);
+		if (k >= 0) {
+			char range[64];
+
+			tuned = t->rules[k].flags;
+			la_flags_text(tuned, text, sizeof(text));
+			range_text(t->rules + k, range, sizeof(range));
+			logprintf(obj, "la_defaults: %s, tuned for %s (%s)\n",
+					text, range, path);
+			if (t->rules[k].other[0])
+				logprintf(obj, "la_defaults: not applying "
+					"\"%s\" from that rule: only single_copy, "
+					"col24, row16 and host_check are\n",
+					t->rules[k].other);
+		}
+		else {
+			/* past the tuned sizes, where nothing fit on the card:
+			   try what takes the least GPU memory */
+			char nofit[80] = "";
+
+			tuned = LA_ALL_FLAGS;
+			la_flags_text(tuned, text, sizeof(text));
+			if (t->nofit > 0)
+				snprintf(nofit, sizeof(nofit), " (nothing fit on "
+					"the card from fit ratio %.2f)", t->nofit);
+			logprintf(obj, "la_defaults: warning: beyond the tuned "
+				"sizes in %s%s; trying the settings that use the "
+				"least GPU memory: %s\n", path, nofit, text);
+		}
+		if (given) {
+			for (i = 0, text[0] = 0; i < sizeof(opts) / sizeof(opts[0]); i++) {
+				if (!(given & opts[i].flag))
+					continue;
+				snprintf(text + strlen(text), sizeof(text) - strlen(text),
+					"%s%s=%d", text[0] ? " " : "",
+					opts[i].name, (on & opts[i].flag) != 0);
+			}
+			logprintf(obj, "la_defaults: as given on the command "
+					"line: %s\n", text);
+		}
+		on |= tuned & ~given;
+		if (t->recommended_vbits > 0 && t->recommended_vbits != VBITS)
+			logprintf(obj, "la_defaults: the tune recommends "
+				"VBITS=%d for this card (%s)\n",
+				t->recommended_vbits,
+				t->build[0] ? t->build : "rebuild");
+	}
+	free(t);
+	return on;
+}
+
+/*-------------------------------------------------------------------*/
 void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 			uint32 first_block_size) {
 
@@ -1566,6 +1871,9 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	CUresult status;
 	block_plan_t plan;
 	uint32 floor_binds = 0;
+	uint32 given, on;
+	int l2_bytes = 0;
+	double avg_col_weight = 0;
 
 	/* select card, save info struct */
 
@@ -1658,33 +1966,66 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 
 	CUDA_TRY(cuMemAlloc(&d->gpu_scratch, VBITS * sizeof(v_t)))
 
-	/* should we store only one copy of the matrix on the card */
+	/* the storage options: single_copy (only A on the card, not A^T),
+	   col24, row16 and host_check, as given on the command line (=1 or
+	   =0), the rest from the settings tuned for this card and matrix
+	   (la_defaults.txt), else off */
 
-	d->single_copy = 0;
-	d->host_check = obj->nfs_args != NULL &&
-		strstr(obj->nfs_args, "host_check=1") != NULL;
-	if (d->host_check)
-		logprintf(obj, "keeping the Lanczos check vector in host memory\n");
-	if (obj->nfs_args != NULL &&
-	    strstr(obj->nfs_args, "single_copy=1") != NULL) {
-		if (d->spmv_engine_run_trans == NULL) {
+	on = choose_storage(obj, p, d, &given);
+
+	if ((on & LA_SINGLE_COPY) && d->spmv_engine_run_trans == NULL) {
+		if (given & LA_SINGLE_COPY) {
 			printf("error: SpMV library does not support "
 				"single_copy=1\n");
 			exit(-1);
 		}
-		d->single_copy = 1;
+		logprintf(obj, "la_defaults: the SpMV library cannot store "
+				"a single copy; using two\n");
+		on &= ~LA_SINGLE_COPY;
+	}
+	if (on & (LA_COL24 | LA_ROW16)) {
+
+		/* an older SpMV library may lack packed CSR, or only its
+		   single-copy transpose: drop what la_defaults chose, and
+		   stop only when the flags given cannot work together */
+
+		uint32 packed_given = given & on & (LA_COL24 | LA_ROW16);
+		uint32 single_ok = d->spmv_engine_run_trans_packed != NULL;
+
+		if (d->spmv_engine_run_packed == NULL ||
+		    ((on & LA_SINGLE_COPY) && !single_ok &&
+		     (given & LA_SINGLE_COPY) && packed_given)) {
+			if (packed_given) {
+				printf("error: SpMV engine does not support packed CSR; rebuild it "
+					"or omit col24=1 and row16=1\n");
+				exit(-1);
+			}
+			logprintf(obj, "la_defaults: the SpMV engine cannot pack "
+					"CSR; not using col24 or row16\n");
+			on &= ~(LA_COL24 | LA_ROW16);
+		}
+		else if ((on & LA_SINGLE_COPY) && !single_ok) {
+			if (packed_given) {
+				logprintf(obj, "la_defaults: the SpMV engine cannot "
+					"pack a single copy; using two copies\n");
+				on &= ~LA_SINGLE_COPY;
+			}
+			else {
+				logprintf(obj, "la_defaults: the SpMV engine cannot "
+					"pack a single copy; not using col24 or row16\n");
+				on &= ~(LA_COL24 | LA_ROW16);
+			}
+		}
+	}
+	d->host_check = (on & LA_HOST_CHECK) != 0;
+	if (d->host_check)
+		logprintf(obj, "keeping the Lanczos check vector in host memory\n");
+	d->single_copy = (on & LA_SINGLE_COPY) != 0;
+	if (d->single_copy)
 		logprintf(obj, "storing a single copy of the matrix "
 				"(no transpose) on the GPU\n");
-	}
-	d->col24 = obj->nfs_args != NULL && strstr(obj->nfs_args, "col24=1") != NULL;
-	d->row16 = obj->nfs_args != NULL && strstr(obj->nfs_args, "row16=1") != NULL;
-	if ((d->col24 || d->row16) &&
-	    (d->spmv_engine_run_packed == NULL ||
-	     (d->single_copy && d->spmv_engine_run_trans_packed == NULL))) {
-		printf("error: SpMV engine does not support packed CSR; rebuild it "
-			"or omit col24=1 and row16=1\n");
-		exit(-1);
-	}
+	d->col24 = (on & LA_COL24) != 0;
+	d->row16 = (on & LA_ROW16) != 0;
 
 	/* Set preferred nonzeros per matrix block. The default sizes the
 	   active input-vector window of each column-slice SpMV block to
@@ -1716,43 +2057,12 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	   slower than two copies everywhere we measured (RTX 3060 -19%,
 	   A100 MPI piece -52%): it then only saves memory */
 
-	p->block_nnz = 1750000000;
-	if (p->unpacked_cols != NULL && p->ncols > 0) {
-		int l2_bytes = 0;
-		uint64 total_weight = 0;
-		uint64 computed;
-		double avg_col_weight;
-
-		CUDA_TRY(cuDeviceGetAttribute(&l2_bytes,
-				CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
-				d->gpu_info->device_handle))
-
-		for (i = 0; i < p->ncols; i++)
-			total_weight += p->unpacked_cols[i].weight;
-		avg_col_weight = (double)total_weight / p->ncols;
-
-		computed = (uint64)((double)(l2_bytes /
-					(d->single_copy ? 3 : 2)) /
-					sizeof(v_t) * avg_col_weight);
-		if (d->single_copy) {
-			uint64 row_floor = MAX(16000000, 2 * (uint64)p->nrows);
-
-			if (computed < row_floor)
-				floor_binds = 1;
-			computed = MAX(computed, row_floor);
-		}
-		else {
-			uint64 row_floor = 12 * (uint64)MAX(p->nrows, p->ncols) *
-					sizeof(v_t) / 32;
-
-			computed = MAX(computed, MAX(128000000, row_floor));
-		}
-		computed = MIN(computed, (uint64)MAX_BLOCK_NNZ);
-		p->block_nnz = (uint32)computed;
+	p->block_nnz = default_block_nnz(p, d, d->single_copy,
+					&l2_bytes, &avg_col_weight, &floor_binds);
+	if (p->unpacked_cols != NULL && p->ncols > 0)
 		logprintf(obj, "computed block_nnz %u (L2 cache %d bytes, "
 				"average column weight %.1f)\n",
 				p->block_nnz, l2_bytes, avg_col_weight);
-	}
 	if (obj->nfs_args != NULL) {
 		const char *tmp;
 		tmp = strstr(obj->nfs_args, "block_nnz=");
