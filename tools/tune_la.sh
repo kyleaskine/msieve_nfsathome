@@ -222,14 +222,16 @@ cg_headroom() {
             lim=$(cat "$d/memory.max" 2>/dev/null)
             [ "$lim" = max ] && lim=""
             cur=$(cat "$d/memory.current" 2>/dev/null)
-            rec=$(awk '$1 == "active_file" || $1 == "inactive_file" { s += $2 } END { print s + 0 }' \
+            # %.0f: an old mawk prints integers past 2^31 as 4.8e+09,
+            # which bash arithmetic cannot read
+            rec=$(awk '$1 == "active_file" || $1 == "inactive_file" { s += $2 } END { printf "%.0f", s }' \
                 "$d/memory.stat" 2>/dev/null)
         else
             lim=$(cat "$d/memory.limit_in_bytes" 2>/dev/null)
             # no limit reads as about 2^63
             [ -n "$lim" ] && [ "${#lim}" -ge 19 ] && lim=""
             cur=$(cat "$d/memory.usage_in_bytes" 2>/dev/null)
-            rec=$(awk '$1 == "total_active_file" || $1 == "total_inactive_file" { s += $2 } END { print s + 0 }' \
+            rec=$(awk '$1 == "total_active_file" || $1 == "total_inactive_file" { s += $2 } END { printf "%.0f", s }' \
                 "$d/memory.stat" 2>/dev/null)
         fi
         if [ -n "$lim" ] && [ -n "$cur" ]; then
@@ -379,7 +381,7 @@ else
 fi
 # rows from an earlier tune in this directory, which the follow-ups and
 # reruns leave out (tune_report.py skips blank lines too)
-first_row=$(awk 'NR > 1 && /[^[:space:]]/' "$results" | wc -l)
+first_row=$(awk 'NR > 1 && NF' "$results" | wc -l)
 gthreads=$(nproc); [ "$gthreads" -gt 16 ] && gthreads=16
 pweight=$(awk 'NR == 2 { printf "%.2f", $4 / $3 }' "$profile")
 
