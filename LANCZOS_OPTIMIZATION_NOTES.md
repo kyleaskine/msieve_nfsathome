@@ -2787,3 +2787,243 @@ densities, 2h10m from the 2-way merge to the last cycle optimization), the
 expected saving is about an hour: one 2-way merge instead of three, and one
 full merge (the TD 130 one, 34 min) instead of 89 minutes of them. The three
 cycle optimizations (34 min) still run one after another.
+
+## 2026-11-25: RTX 3060 tune with follow-ups and fit-ratio rules
+
+RTX 3060 12 GB (sm_86, 3 MB L2), driver 610.57.04, native Linux 6.8 in a
+container, Ryzen 9 5900X, 32 GB MemTotal. nvidia-smi reports a maximum PCIe
+link of gen 3 x16. Source 0f7279a, tune defaults: sizes 7-45M at 103.6
+nonzeros per column, VBITS 128 and 256, 90 s window, 30 s warmup, `-t 8`,
+reruns within 3%, row16/host_check follow-ups. 14.3 GB was available at the
+start (15.3 GB under the cgroup limit). Other processes were stopped before
+14M, and the 25M runs took up to 24.7 GB. dims/s, the mean of two runs where
+the tune repeated a setting:
+
+| Size (fit ratio at 128 / 256) | 256 two + col24 | 256 two | 256 single + col24 | 256 single | 128 two + col24 | 128 two | 128 single | 128 single + col24 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 7M (0.34 / 0.35) | **659.4** | 638.1 | 490.2 | 479.5 | 427.7 | 433.9 | 404.0 | 399.6 |
+| 14M (0.77 / 0.87) | **305.8** | 298.7 | 206.7 | 202.4 | 205.1 | 203.9 | 156.4 | 155.8 |
+| 25M (1.58 / 2.30) | NORAM | NORAM | **103.3** | NORAM | 100.5 | NORAM | 69.5 | 69.5 |
+| 35M (2.58 / 5.73) | NORAM | NOFIT | NORAM | NORAM | NORAM | NORAM | NORAM | NORAM |
+| 45M (3.97 / 31.25) | NOFIT | NOFIT | NOFIT | NOFIT | NORAM | NORAM | NORAM | NORAM |
+
+Follow-ups, on the fastest setting that streamed at each size and VBITS
+(two copies streamed at 14M; two + col24 stayed on the card there, or the
+follow-ups would have started from it):
+
+| Size, VBITS | Streamed setting | + row16 | + host_check |
+|---|---:|---:|---:|
+| 14M, 256 | two: 298.7 | 287.4 (-3.8%) | 298.7 (0.0%) |
+| 14M, 128 | two: 203.9 | 194.6 (-4.6%) | 204.2 (+0.1%) |
+| 25M, 256 | single + col24: 103.3 | 100.0 (-3.2%) | 102.9 (-0.4%) |
+| 25M, 128 | two + col24: 100.5 | 99.2 (-1.3%) | 99.8 (-0.7%) |
+
+At 35M and 45M VBITS 256, the all-four-flags follow-up was NORAM too.
+
+`la_defaults.txt` from this tune, and the report's `make all CUDA=86
+VBITS=256`:
+- VBITS 256 (recommended): fit ratio below 1.00 `col24=1` (two copies +
+  col24); 1.00 to 5.73 `single_copy=1 col24=1 host_check=1`.
+- VBITS 128: below 0.51 msieve's defaults (two copies); 0.51 and up
+  `col24=1`.
+
+The 5070's file (2026-11-24) is VBITS 128 with single copy at every size,
+so the two cards share no rule.
+
+- The numbers repeat the October 11 3060 tune within 1%: 659.4 against
+  654, 305.8 against 306, 103.3 against 104, and VBITS 128 two + col24
+  100.5 against 101.
+- VBITS 256 was faster at every size that ran: +52% at 7M, +49% at 14M,
+  +2.8% at 25M. The 5070 tune (2026-11-24) recommended VBITS 128.
+- Two copies won wherever they ran, even streaming against a resident
+  single copy. At 14M, two copies streamed and still beat single copy by
+  30% (VBITS 128) and 48% (VBITS 256). At 25M VBITS 128, two + col24 beat
+  single + col24 by 45%. On 3 MB of L2, single copy's blocks sit at the
+  2 x nrows floor.
+- col24 on two copies with the matrix on the card: +3.3% at VBITS 256,
+  -1.4% at 128 (7M). At 14M it kept two copies on the card (+2.4% and
+  +0.6%).
+- row16 lost 1.3-4.6% everywhere it ran, and host_check stayed within
+  0.7%, unlike the C207 on the 5070 (+12.9% and +1.2%). The report does not
+  say whether these runs were copy-bound. `copied_mib_per_iter` in that
+  machine's `results.tsv` would.
+- The 35M and 45M NORAM rows show 16-22 GB of host RAM: roughly the matrix
+  as loaded. The tune stops a run once msieve logs its GPU plan, so these
+  runs were probably stopped before they pinned anything, not killed (the
+  October 11 tune had 12 kernel kills). The NOFIT rows are VBITS 256
+  layouts that cannot fit on the card.
+- **Open question, 1.00 to 2.30 at VBITS 256.** At 25M every two-copy
+  setting was NORAM, so the rule from 1.00 up chose among single-copy
+  settings only. Everywhere else on this card two copies won by 30-48%, so
+  two + col24 may beat this rule from 1.00 to about 2.30, on any 3060 host
+  with RAM for it. Two + col24 took 10.9 GB at 14M (VBITS 256, on the card)
+  and 24.5 GB at 25M (VBITS 128, streaming). Intermediate sizes at VBITS
+  256 (`-v 256 -s "18 21"` into the same `-o`) would settle it.
+- **The end at 5.73 comes from host RAM, not from the card.** At 35M VBITS
+  256 only two copies was NOFIT, and the rest, all four flags included,
+  were NORAM. The report counts a mix of NOFIT and NORAM as nothing fitting
+  (`is_nofit`), so the last rule ends there. The 5070, also 12 GB, ran
+  single copy at 35M VBITS 256 by streaming. Past 5.73, msieve warns that
+  nothing fit and uses all four flags, which is what the 5070's tune picked
+  at high fit ratios. On this host such a matrix would not fit in RAM
+  anyway.
+- Before 0f7279a, the tune's cgroup check summed page cache with awk
+  `print`. mawk 1.3.3, the default awk on older Debian and Ubuntu, prints
+  values past 2^31 as 4.8e+09, which bash arithmetic rejects. The tune then
+  logged an error every second and judged memory by MemAvailable alone.
+  Here MemAvailable was the lower figure anyway. That first attempt also
+  had one FAIL with no reason recorded: 7M VBITS 128 two, 2.5 minutes in,
+  after it had loaded the whole matrix (6.3 GB resident). The same setting
+  ran twice without trouble in this tune.
+
+## 2026-11-25: RTX 4080 SUPER tune on a PCIe gen 3 host
+
+RTX 4080 SUPER 16 GB (sm_89, 64 MB L2), driver 580.126.09, native Linux 6.8
+in a container, two-socket Xeon E5-2673 v4 (Broadwell, 80 threads), 264 GB
+MemTotal (87 GB free under the cgroup limit). nvidia-smi reports a maximum
+PCIe link of gen 3 x16: the card supports gen 4, but Xeon E5 v4 only has
+PCIe 3.0. Source 708ec74 (its awk printed the cgroup sums correctly), tune
+defaults as in the 3060 run above. The tune took 9h35m. dims/s, the mean of
+two runs where the tune repeated a setting:
+
+| Size (fit ratio at 128 / 256) | 128 single | 128 single + col24 | 128 two | 128 two + col24 | 256 single | 256 single + col24 | 256 two | 256 two + col24 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 7M (0.18 / 0.19) | 2569.4 | 2539.1 | 3219.1 | 3256.7 | 3348.8 | **3401.0** | 3220.5 | 3289.0 |
+| 14M (0.41 / 0.48) | 1316.2 | 1302.8 | 1283.9 | 1267.1 | 1579.5 | **1621.3** | 1191.5 | 1255.7 |
+| 25M (0.86 / 1.26) | **767.8** | 758.9 | 118.2 | 220.2 | 344.1 | 759.3 | 178.4 | 317.9 |
+| 35M (1.43 / 2.56) | 94.2 | 234.2 | 53.9 | 81.6 | 97.1 | 129.2 | 91.3 | 138.2 |
+| 45M (2.18 / 5.02) | 44.1 | 64.1 | 36.5 | 49.7 | 57.2 | 72.8 | NOFIT | 87.3 |
+
+Follow-ups, on the fastest setting that streamed at each size and VBITS
+(nothing streamed at 7M and 14M; 25M VBITS 128 single copy stayed on the
+card, so the follow-ups there started from two copies). host_check was added
+to the faster of the first two:
+
+| Size, VBITS | Streamed setting | + row16 | + host_check |
+|---|---:|---:|---:|
+| 25M, 128 | two + col24: 220.2 | 267.8 (+21.6%) | 311.6 (+16.4%) |
+| 25M, 256 | single + col24: 759.3 | 751.2 (-1.1%) | 763.6 (+0.6%, without row16) |
+| 35M, 128 | single + col24: 234.2 | **413.0** (+76.3%) | 408.8 (-1.0%) |
+| 35M, 256 | two + col24: 138.2 | 145.6 (+5.4%) | 160.1 (+10.0%) |
+| 45M, 128 | single + col24: 64.1 | 95.8 (+49.5%) | **104.1** (+8.7%) |
+| 45M, 256 | two + col24: 87.3 | 96.2 (+10.2%) | 96.6 (+0.4%) |
+
+`la_defaults.txt` from this tune, and the report's `make all CUDA=89
+VBITS=128`:
+- VBITS 128 (recommended): fit ratio below 0.27 `col24=1` (two copies +
+  col24); 0.27 to 1.00 `single_copy=1`; 1.00 to 1.76 `single_copy=1 col24=1
+  row16=1`; 1.76 and up all four flags.
+- VBITS 256: below 1.00 `single_copy=1 col24=1`; 1.00 to 1.80
+  `single_copy=1 col24=1 host_check=1`; 1.80 to 3.59 `col24=1 row16=1
+  host_check=1` (two copies); 3.59 and up `col24=1 row16=1`.
+
+Fastest setting per size on the three cards tuned with the current tune:
+
+| Size | 4080 SUPER (16 GB, 64 MB L2, gen 3) | 5070 (12 GB, 48 MB L2, gen 5, WSL; 2026-11-24) | 3060 (12 GB, 3 MB L2, gen 3) |
+|---|---|---|---|
+| 7M | 3401.0 (256 single + col24) | 3248.3 (256 single) | 659.4 (256 two + col24) |
+| 14M | 1621.3 (256 single + col24) | 1393.9 (256 single) | 305.8 (256 two + col24) |
+| 25M | 767.8 (128 single, on the card) | 645.0 (128 single + col24 + host_check) | 103.3 (256 single + col24) |
+| 35M | 413.0 (128 single + col24 + row16) | 323.4 (128, all four) | NORAM |
+| 45M | 104.1 (128, all four) | 209.2 (128, all four) | NORAM |
+
+- While the matrix fits, the 4080 SUPER is the fastest of the three, and
+  with 16 GB it still holds 25M at VBITS 128 (fit ratio 0.86, where the
+  5070 streams at 1.44).
+- At 45M the 5070 is twice as fast, although the 4080 SUPER's fit ratio is
+  half the 5070's (2.18 against 4.33) and it streams less. This fits a
+  gen 3 link at roughly a quarter of the 5070's measured 45 GiB/s. At
+  104.1 dims/s an iteration takes 1.23 s, about what 12-13 GB/s needs for
+  the ~6-7 GB this layout probably streams, at about two uploads per
+  streamed byte. That is an estimate: `copied_mib_per_iter` in that
+  machine's `results.tsv` would confirm it. The host has two sockets, so
+  pinned buffers on the socket away from the GPU may also cost something
+  (not checked).
+- On this link, every byte saved from a streamed matrix pays. col24 gained
+  149% (35M VBITS 128 single), and row16 added 76% (35M) and 49% (45M) on
+  top. host_check added 8.7% at 45M, and 16% on two copies at 25M. That is
+  far more than on the 5070's C207 (+12.9% and +1.2%). Near a fit ratio of
+  1, a small cut in matrix size removes a large share of what streams: what
+  streams is only the excess over the room on the card.
+- Two copies win only at 7M VBITS 128 (+25% over single). Elsewhere single
+  copy wins, as on the 5070 and unlike the 3060: on 64 MB of L2,
+  single-copy blocks stay above the row floor. col24 costs about 1% at
+  VBITS 128 while the matrix is on the card (14M, 25M).
+- The VBITS 256 rule at 45M picked row16 without host_check, though
+  host_check was 0.4% faster. The report sends such a tie to run order only
+  when MB needed and MB streamed are both equal, so host_check did not
+  change how much streamed. Probably everything streams there: the VBITS
+  256 vectors take most of the card.
+- Follow-up gap: at 35M VBITS 256, row16 went to two + col24 (138.2), and
+  single + col24 (129.2, 7% behind) never got it, although the same step
+  gave single copy +76% at VBITS 128. This doesn't change the VBITS pick
+  (413.0 at VBITS 128 is far ahead), but the VBITS 256 rules from 1.80 up
+  may be wrong.
+
+## 2026-11-30: Starting-row index for CUDA SpMV
+
+RTX 5070, VBITS 128, TD 110-profile synthetic matrix with 14M columns.
+All 14 blocks stayed resident with `single_copy=1 col24=1 row16=0
+host_check=0 max_gpu_mem=8500`. Each run used a 15 s warmup and a 45 s
+measurement window. Two runs of the `0f7279a` baseline bracketed the
+experimental builds.
+
+| Build | dims/s | Approx. ms/iteration | vs. mean baseline |
+|---|---:|---:|---:|
+| Base before | 1336.1 | 95.2 | |
+| Packed-column preload | 1294.2 | 98.3 | -2.5% |
+| Starting-row index | 1364.2 | 93.3 | +2.8% |
+| Base after | 1317.5 | 96.6 | |
+
+The index beat the faster baseline by 2.1% and added 9.90 MiB. Each
+variant had one measurement window, and the baseline runs differed by
+1.4%. Both variants passed GPU SpMV checks against the CPU reference,
+full synthetic solves, and checkpoint restarts in both directions with
+the baseline.
+
+The built-in SpMV engine uses the index by default. Pass
+`tile_index=0` or `tile_index=1` in `bench_la.sh -a` to compare layouts
+on one binary. After review, external engine libraries built from this
+source (`CUDA_SINGLE_BINARY=0`, the `WIN=1` default) use it too: msieve
+asks the engine through `spmv_engine_row_flags`, where it first checked
+only for the built-in engine. The autotuner also stopped fixing 256-item
+segments, which skip the index, when the first block it saw was empty.
+Validated on the 5070 (2026-12-01): `tools/test_spmv_packed.cu` at VBITS
+64, 128 and 256, which now also requires a deliberately wrong index to
+give wrong products in every kernel and direction, and
+`tools/test_lanczos_packed.py` against a 0f7279a baseline. Solves through
+`spmvlib=` with an engine library from this source used the index; with
+one from 0f7279a they used the old layout and logged that `tile_index=1`
+was ignored. Dependencies verified in both. The flag also controls which layout is used to compute
+the unpacked single-copy fit ratio for `la_defaults.txt`.
+
+The RTX 5070, RTX 3060 and RTX 4080 SUPER tunes above predate the index.
+Their fit ratios and measured layouts exclude its bytes. With the index
+enabled, the synthetic 14M raw single-copy estimate rose from 5843.72 to
+5853.62 MiB. At 5850 MiB of sparse room this crosses the RTX 5070 rule
+boundary and selects the rule with `col24=1`. A tight `max_gpu_mem` can
+also change which blocks stream. Use a fresh `-o` directory for indexed
+tunes so the report averages runs with the same layout. Use the
+pre-index revision if extending an existing tune, including the planned
+`-v 256 -s "18 21"` runs for the RTX 3060.
+
+### Real TD110 matrix
+
+RTX 5070, VBITS 128, 23,518,039 columns and 2,257,695,904 sparse nonzeros
+after packing the dense rows. All four runs used the same executable,
+`single_copy=1 col24=1 row16=0 host_check=1 max_gpu_mem=9000 la_defaults=0`
+and `-t 8`. Each measured 60 s after a 20 s warmup and passed the
+Lanczos integrity check at shutdown.
+
+| Run order | `tile_index` | dims/s | Approx. ms/iteration | Streamed blocks | Uploaded MiB/iteration |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0 | 673.6 | 188.9 | 8 of 23 | 4532.506 |
+| 2 | 1 | 707.9 | 179.7 | 8 of 23 | 4541.506 |
+| 3 | 1 | 710.9 | 179.0 | 8 of 23 | 4541.506 |
+| 4 | 0 | 694.0 | 183.3 | 8 of 23 | 4532.506 |
+
+The index averaged 709.4 dims/s versus 683.8 with binary search, a 3.7%
+gain. It averaged 2.2% more than the faster control. The two control
+windows differed by 3.0%. Tile rows added 16.82 MiB across the matrix and
+9.00 MiB per iteration to the uploads (+0.20%). All runs issued 12
+uploads per iteration and used two staging buffers.

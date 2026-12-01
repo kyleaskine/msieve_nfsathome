@@ -30,9 +30,14 @@ typedef void (*spmv_engine_run_func)(void * e,
 
 /* Optional new entry points; the original struct and functions keep their
    ABI for external engines. col_bytes is 3 or 4; row_format is from
-   spmv_format.h. Both products use the same packed representation. */
+   spmv_format.h and can include the tile-index flag. Both products use
+   the same packed representation. */
 typedef void (*spmv_engine_run_packed_func)(void *e, spmv_data_t *data,
 				uint32_t col_bytes, uint32_t row_format);
+
+/* Optional: the row_format flags (SPMV_ROWS_TILE_INDEX) the packed entry
+   points accept. Engines that do not export it get no flags. */
+typedef uint32_t (*spmv_engine_row_flags_func)(void);
 
 /* optional: kernel for the gather products (spmv_engine_run) */
 enum {

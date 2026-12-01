@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # report_job.sh -- build the NFS@Home forum post for a finished job and
-#                  upload msieve.log to pastebin.
+#                  upload msieve.log to the NFS@Home pastebin.
 #
 # Usage:  ./report_job.sh [JOBNAME] [options]
 #
@@ -11,35 +11,41 @@
 #                  more than once; files are concatenated in order -- use this
 #                  when the Lanczos run happened on a remote box and you have
 #                  its log separately.
+#   -c             also mark the job COMPLETED, with postprocessor
+#                  "NAME: p58 * p67 * p108" (the factor sizes from the log),
+#                  once its log is linked; only if every factor is prime
 #   -g NAME        override the GPU name (default: parsed from the log)
 #   -n             don't upload anything, just print the post
-#   -t             test the pastebin credentials (login only, no paste) and exit
+#   -p NAME        the name for -c (default: the job's postprocessor field, up
+#                  to any colon)
+#   -q QUEUE       the job's queue: 14e, 15e, 15e_small, 16e, 16e_small or
+#                  cuda (default: look for JOBNAME in all of them)
+#   -r             upload the log even if the job already has one, and point
+#                  the job at the new copy
+#   -t             check the API key: look the job up, show its status, exit
 #   -u URL         use this pastebin URL instead of uploading
 #   -h             help
 #
-# Pastebin credentials (optional) live in ~/.pastebin_credentials or
-# ./.pastebin_credentials, mode 600.  The file is parsed, not sourced: write the
-# values literally, no shell escaping, no spaces around the '='.
-#
-#   PASTEBIN_API_KEY=<dev key from https://pastebin.com/doc_api>
-#   PASTEBIN_USER=<your pastebin username>      # omit for an anonymous paste
-#   PASTEBIN_PASS=<your pastebin password>
-#
-# or, if you'd rather not store the password, the long-lived key that
-# api_login.php hands back:
-#
-#   PASTEBIN_USER_KEY=<user key>
-#
-# With user+pass the paste is public and owned by your account; with only the
-# dev key it is a public guest paste; with neither, upload is skipped and the
-# post is printed with a placeholder.
+# The log goes through the NFS@Home queue API
+# (https://escatter11.fullerton.edu/nfs/queue_api.md), which also sets the
+# job's pastebin field, so the status pages link to it.  If the job already
+# has a log, the post links that one and nothing is uploaded (-r replaces it).
+# With -c, that and the status and postprocessor fields are all a finished
+# job needs.  The API key goes in ~/.config/nfsq/key, mode 600 (see
+# nfs_api.sh).
 
 set -uo pipefail
+
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/nfs_api.sh" || exit 1
 
 LOGS=()
 GPU_OVERRIDE=""
 NO_PASTE=0
-TEST_LOGIN=0
+TEST_KEY=0
+REPLACE=0
+COMPLETE=0
+POSTPROC=""
+QUEUE=""
 PASTE_URL=""
 JOB=""
 
@@ -50,20 +56,23 @@ need_arg() { [ "$1" -ge 2 ] || { echo "$2 needs an argument (see -h)" >&2; exit 
 while [ $# -gt 0 ]; do
     case "$1" in
         -f) need_arg $# -f; LOGS+=("$2"); shift 2 ;;
+        -c) COMPLETE=1; shift ;;
         -g) need_arg $# -g; GPU_OVERRIDE="$2"; shift 2 ;;
+        -p) need_arg $# -p; POSTPROC="$2"; shift 2 ;;
+        -q) need_arg $# -q; QUEUE="$2"; shift 2 ;;
         -u) need_arg $# -u; PASTE_URL="$2"; shift 2 ;;
         -n) NO_PASTE=1; shift ;;
-        -t) TEST_LOGIN=1; shift ;;
+        -r) REPLACE=1; shift ;;
+        -t) TEST_KEY=1; shift ;;
         -h|--help) usage ;;
         -*) echo "unknown option: $1" >&2; exit 1 ;;
         *)  JOB="$1"; shift ;;
     esac
 done
-
-[ ${#LOGS[@]} -eq 0 ] && LOGS=(msieve.log)
-for f in "${LOGS[@]}"; do
-    [ -r "$f" ] || { echo "cannot read $f" >&2; exit 1; }
-done
+if [ "$COMPLETE" -eq 1 ] && { [ "$NO_PASTE" -eq 1 ] || [ -n "$PASTE_URL" ]; }; then
+    echo "-c needs the log linked through the API, so not with -n or -u" >&2
+    exit 1
+fi
 
 # ---- job name -------------------------------------------------------------
 if [ -z "$JOB" ]; then
@@ -74,6 +83,25 @@ if [ -z "$JOB" ]; then
         echo "note: no jobname.txt and no name given, using '$JOB'" >&2
     fi
 fi
+
+if [ "$TEST_KEY" -eq 1 ]; then
+    nfsq_load_key || exit 1
+    echo "key file: $NFSQ_KEY_FILE"
+    nfsq_find "$JOB" "$QUEUE" || exit 1
+    echo "$JOB: queue $NFSQ_QUEUE, status ${N_status:-?} (${N_status_name:-?})"
+    echo "postprocessor: ${N_postprocessor:-<none>}"
+    if [ -n "${N_pastebin:-}" ]; then
+        echo "pastebin: $(nfsq_paste_url "$N_pastebin")"
+    else
+        echo "pastebin: <none>"
+    fi
+    exit 0
+fi
+
+[ ${#LOGS[@]} -eq 0 ] && LOGS=(msieve.log)
+for f in "${LOGS[@]}"; do
+    [ -r "$f" ] || { echo "cannot read $f" >&2; exit 1; }
+done
 
 # ---- assemble the log we parse and paste ----------------------------------
 LOG=$(mktemp); trap 'rm -f "$LOG"' EXIT
@@ -192,119 +220,85 @@ done
 [ "$COMPOSITE" -eq 1 ] && { echo "warning: a composite (c) cofactor is in the output -- NOT fully factored" >&2; warn=1; }
 
 # ---- pastebin -------------------------------------------------------------
-# Read KEY=VALUE lines out of the credentials file *without* sourcing it, so
-# that shell metacharacters in a password ($ ` ! " ' \ space #) are literal.
-# One optional layer of matching surrounding quotes is stripped, so both
-#   PASTEBIN_PASS=my$ecret!
-#   PASTEBIN_PASS='my$ecret!'
-# give the same password.  Don't put spaces around the '='.
-CRED_API_KEY=""; CRED_USER=""; CRED_PASS=""; CRED_USER_KEY=""
-read_creds() {
-    local line k v
-    while IFS= read -r line || [ -n "$line" ]; do
-        line=${line%$'\r'}
-        case "$line" in ''|'#'*) continue ;; esac
-        case "$line" in *=*) ;; *) continue ;; esac
-        k=${line%%=*}
-        v=${line#*=}
-        k=${k#"${k%%[![:space:]]*}"}          # trim whitespace around the key
-        k=${k%"${k##*[![:space:]]}"}
-        case "$v" in
-            \"*\") v=${v#\"}; v=${v%\"} ;;
-            \'*\') v=${v#\'}; v=${v%\'} ;;
-        esac
-        case "$k" in
-            PASTEBIN_API_KEY)  CRED_API_KEY=$v ;;
-            PASTEBIN_USER)     CRED_USER=$v ;;
-            PASTEBIN_PASS)     CRED_PASS=$v ;;
-            PASTEBIN_USER_KEY) CRED_USER_KEY=$v ;;
-        esac
-    done < "$1"
-}
-
-find_creds() {
-    local c
-    for c in ./.pastebin_credentials "$HOME/.pastebin_credentials"; do
-        [ -r "$c" ] && { printf '%s' "$c"; return 0; }
-    done
-    return 1
-}
-
+# Sets PASTE_URL, and JOB_POSTPROC for -c.  Messages go to stderr.
+JOB_POSTPROC=""
 upload() {
-    local creds
-    creds=$(find_creds) || {
-        echo "note: no .pastebin_credentials found, skipping upload" >&2
-        return 1
-    }
-    # NB: the file is parsed, never sourced -- a password full of $ ` ! " ' or
-    # spaces is taken exactly as written.
-    read_creds "$creds"
-    local key="$CRED_API_KEY"
-    [ -z "$key" ] && { echo "note: PASTEBIN_API_KEY not set in $creds" >&2; return 1; }
-
-    # cache is per-account: changing PASTEBIN_USER must not reuse the old key
-    local userkey="$CRED_USER_KEY" cache="$HOME/.cache/pastebin_user_key_${CRED_USER//[^A-Za-z0-9_.-]/_}"
-    if [ -z "$userkey" ] && [ -n "$CRED_USER" ] && [ -n "$CRED_PASS" ]; then
-        [ -r "$cache" ] && userkey=$(cat "$cache")
-        if [ -z "$userkey" ]; then
-            userkey=$(curl -s --max-time 30 https://pastebin.com/api/api_login.php \
-                        -d "api_dev_key=$key" \
-                        --data-urlencode "api_user_name=$CRED_USER" \
-                        --data-urlencode "api_user_password=$CRED_PASS")
-            case "$userkey" in
-                Bad*|*"error"*|"") echo "pastebin login failed: $userkey" >&2; userkey="" ;;
-                *) mkdir -p "$(dirname "$cache")"
-                   ( umask 077; printf '%s' "$userkey" > "$cache" ) ;;
-            esac
-        fi
+    nfsq_load_key || return 1
+    nfsq_find "$JOB" "$QUEUE" || return 1
+    JOB_POSTPROC=${N_postprocessor:-}
+    if [ -n "${N_pastebin:-}" ] && [ "$REPLACE" -eq 0 ]; then
+        PASTE_URL=$(nfsq_paste_url "$N_pastebin")
+        echo "note: $JOB already has a log ($PASTE_URL), so nothing was uploaded;" \
+             "-r uploads this one and points $JOB at it instead" >&2
+        return 0
     fi
-
-    local out
-    out=$(curl -s --max-time 120 https://pastebin.com/api/api_post.php \
-            -d "api_dev_key=$key" \
-            -d "api_option=paste" \
-            -d "api_paste_private=0" \
-            -d "api_paste_expire_date=N" \
-            -d "api_paste_format=text" \
-            ${userkey:+-d "api_user_key=$userkey"} \
-            --data-urlencode "api_paste_name=$JOB msieve.log" \
-            --data-urlencode "api_paste_code@$LOG")
-    case "$out" in
-        https://pastebin.com/*) printf '%s' "$out"; return 0 ;;
-        *) echo "pastebin upload failed: $out" >&2
-           # a stale cached user key is the usual cause
-           [ -n "$userkey" ] && rm -f "$cache"
-           return 1 ;;
+    local size reply code
+    size=$(stat -c %s "$LOG")
+    if [ "$size" -gt $((8 * 1024 * 1024)) ]; then
+        echo "the log is $size bytes, over the pastebin's 8 MB limit" >&2
+        return 1
+    fi
+    reply=$(mktemp)
+    code=$(nfsq_curl "$reply" -s --max-time 300 \
+             --form-string action=pastebin --form-string "queue=$NFSQ_QUEUE" \
+             --form-string "name=$JOB" \
+             -F "text=@$LOG;type=text/plain;filename=msieve.log" "$NFSQ_URL")
+    nfsq_parse "$reply"
+    rm -f "$reply"
+    if [ "$code" != 200 ] && [ "$code" != 201 ] || [ "${J_ok:-}" != 1 ] ||
+       [ -z "${J_url:-}" ]; then
+        echo "pastebin upload failed: $(nfsq_why "$code")" >&2
+        return 1
+    fi
+    # the status pages link pastebin/KEY next to the API
+    case "$J_url" in
+        https://*) ;;
+        *) J_url="${NFSQ_URL%/*}/pastebin/${J_key:-}" ;;
     esac
+    echo "uploaded ${J_bytes:-?} bytes as $J_url; $JOB's pastebin field was" \
+         "${J_previous_pastebin:-empty}" >&2
+    PASTE_URL=$J_url
 }
 
-if [ "$TEST_LOGIN" -eq 1 ]; then
-    creds=$(find_creds) || { echo "no .pastebin_credentials found" >&2; exit 1; }
-    read_creds "$creds"
-    echo "credentials file: $creds"
-    [ -z "$CRED_API_KEY" ] && { echo "PASTEBIN_API_KEY is not set" >&2; exit 1; }
-    echo "api key:  ${#CRED_API_KEY} chars"
-    echo "user:     ${CRED_USER:-<none, will paste anonymously>}"
-    echo "password: ${#CRED_PASS} chars"
-    if [ -n "$CRED_USER_KEY" ]; then
-        echo "user key given directly in the file, nothing to test"
-        exit 0
+# ---- mark the job completed (-c) --------------------------------------------
+complete() {
+    if [ -z "$FACTORS" ] || [ "$COMPOSITE" -eq 1 ]; then
+        echo "not marking $JOB completed: the log does not show it fully factored" >&2
+        return 1
     fi
-    [ -z "$CRED_USER" ] && exit 0
-    resp=$(curl -s --max-time 30 https://pastebin.com/api/api_login.php \
-             -d "api_dev_key=$CRED_API_KEY" \
-             --data-urlencode "api_user_name=$CRED_USER" \
-             --data-urlencode "api_user_password=$CRED_PASS")
-    case "$resp" in
-        Bad*|*error*|"") echo "login FAILED: $resp" >&2; exit 1 ;;
-        *) echo "login ok, user key: ${resp:0:4}...${resp: -4} (${#resp} chars)"
-           rm -f "$HOME/.cache/pastebin_user_key_${CRED_USER//[^A-Za-z0-9_.-]/_}"
-           exit 0 ;;
-    esac
-fi
+    local who=${POSTPROC:-${JOB_POSTPROC%%:*}} sizes pp reply code
+    who=${who%"${who##*[![:space:]]}"}
+    if [ -z "$who" ]; then
+        echo "not marking $JOB completed: it has no postprocessor; give your name with -p" >&2
+        return 1
+    fi
+    # p58 * p67 * p108; probable primes (prp58) are written p58 too
+    sizes=$(printf '%b\n' "$FACTORS" |
+            awk 'NF { t = $1; sub(/^prp/, "p", t); printf "%s%s", (n++ ? " * " : ""), t }')
+    pp="$who: $sizes"
+    reply=$(mktemp)
+    code=$(nfsq_curl "$reply" -s --max-time 60 \
+             --form-string action=update --form-string "queue=$NFSQ_QUEUE" \
+             --form-string "name=$JOB" --form-string status=4 \
+             --form-string "postprocessor=$pp" "$NFSQ_URL")
+    nfsq_parse "$reply"
+    rm -f "$reply"
+    if [ "$code" != 200 ] && [ "$code" != 201 ] || [ "${J_ok:-}" != 1 ]; then
+        echo "marking $JOB completed failed: $(nfsq_why "$code")" >&2
+        return 1
+    fi
+    echo "$JOB is now ${N_status_name:-COMPLETED}, postprocessor" \
+         "\"${N_postprocessor:-$pp}\"" >&2
+}
 
 if [ -z "$PASTE_URL" ] && [ "$NO_PASTE" -eq 0 ]; then
-    PASTE_URL=$(upload) || PASTE_URL="<paste failed -- upload msieve.log manually>"
+    if ! upload; then
+        PASTE_URL="<paste failed -- upload msieve.log manually>"
+        [ "$COMPLETE" -eq 1 ] && echo "not marking $JOB completed: its log is not linked" >&2
+        warn=1
+    elif [ "$COMPLETE" -eq 1 ]; then
+        complete || warn=1
+    fi
 fi
 
 # ---- emit -----------------------------------------------------------------

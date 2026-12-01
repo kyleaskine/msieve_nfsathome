@@ -32,9 +32,10 @@ typedef struct {
 	CUdeviceptr col_entries;        /* uint32 or packed 24-bit indices */
 	CUdeviceptr row_entries;        /* raw or grouped relative pointers */
 
-	/* column indices followed by row pointers (at row_offset), in
-	   host memory (row_offset is in bytes) while the matrix is set up;
-	   for streamed blocks it stays there, pinned */
+	/* column indices, then the tile row index if row_format has
+	   SPMV_ROWS_TILE_INDEX, then the row pointers at row_offset (in
+	   bytes, a multiple of 256), in host memory while the matrix is
+	   set up; for streamed blocks it stays there, pinned */
 	uint8 *host_data;
 	size_t row_offset;
 	size_t row_bytes;
@@ -95,6 +96,7 @@ typedef struct {
 	spmv_engine_run_packed_func spmv_engine_run_packed;
 	spmv_engine_run_packed_func spmv_engine_run_trans_packed;
 	spmv_engine_set_kernel_func spmv_engine_set_kernel;
+	uint32 spmv_row_flags;		/* row_format flags it accepts */
 	int spmv_kernel;		/* SPMV_KERNEL_* requested */
 	void * spmv_engine;
 

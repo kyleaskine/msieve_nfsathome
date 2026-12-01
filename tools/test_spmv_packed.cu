@@ -72,7 +72,26 @@ static void test_codecs() {
     CHECK(spmv_col_bytes(0, 100) == 4);
 }
 
-static void test_matrix(uint32_t rows, uint32_t cols, int shape, bool prime_empty) {
+static void test_tile_rows() {
+    // Leading, interior and trailing empty rows, a split long row,
+    // an exact boundary, and a final partial tile.
+    for (const auto &ptr : {std::vector<uint32_t>{0, 0, 0},
+                            std::vector<uint32_t>{0, 0, 512, 512, 512, 2048, 2048},
+                            std::vector<uint32_t>{0, 0, 512, 512, 512, 2048, 2051, 2051}}) {
+        const size_t entries = (ptr.back() + 511) / 512;
+        CHECK(spmv_tile_row_bytes(ptr.back()) == entries * sizeof(uint32_t));
+        std::vector<uint32_t> tiles(entries + 1, UINT32_MAX);
+        spmv_pack_tile_rows(tiles.data(), ptr.data(), ptr.size() - 1);
+        for (size_t t = 0; t < entries; ++t) {
+            auto next = std::upper_bound(ptr.begin(), ptr.end(), t * 512);
+            CHECK(tiles[t] == next - ptr.begin() - 1);
+        }
+        CHECK(tiles.back() == UINT32_MAX);
+    }
+}
+
+static void test_matrix(uint32_t rows, uint32_t cols, int shape,
+                        bool prime_empty, bool indexed) {
     std::vector<uint32_t> ptr(rows + 1, 0), idx;
     for (uint32_t r = 0; r < rows; r++) {
         uint32_t len = shape == 0 ? (r % 7 == 0 ? 0 : random_word() % 13) :
@@ -102,11 +121,15 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape, bool prime_empt
         std::vector<uint32_t> row((rb + 3) / 4, 0);
         if (rf) spmv_pack_rows(row.data(), ptr.data(), rows);
         else memcpy(row.data(), ptr.data(), rb);
-        size_t ib = (idx.size() * cb + 3) & ~(size_t)3;
-        std::vector<uint32_t> col(std::max((size_t)1, ib / 4), 0);
+        size_t words = spmv_col_words(idx.size(), cb);
+        size_t tile_words = indexed ? spmv_tile_row_bytes(idx.size()) / 4 : 0;
+        std::vector<uint32_t> col(std::max((size_t)1, words + tile_words), 0);
         if (cb == 4 && !idx.empty()) memcpy(col.data(), idx.data(), idx.size() * 4);
         else for (size_t j = 0; j < idx.size(); j++)
             spmv_col24_put(col.data(), j, idx[j]);
+        if (indexed)
+            spmv_pack_tile_rows(col.data() + words, ptr.data(), rows);
+        const uint32_t format = rf | (indexed ? SPMV_ROWS_TILE_INDEX : 0);
         uint32_t *dr, *dc;
         GPU(cudaMalloc(&dr, rb)); GPU(cudaMalloc(&dc, col.size() * 4));
         GPU(cudaMemcpy(dr, row.data(), rb, cudaMemcpyHostToDevice));
@@ -125,7 +148,7 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape, bool prime_empt
             spmv_engine_run_packed(engine, &zero, 4, SPMV_ROWS_U32);
             GPU(cudaDeviceSynchronize()); GPU(cudaFree(empty));
         }
-        for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++) {
+        auto matches_oracle = [&](int mode, int transpose) {
             spmv_engine_set_kernel(engine, mode);
             size_t n = transpose ? cols : rows;
             std::vector<v_t> expected(n), actual(n);
@@ -134,10 +157,22 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape, bool prime_empt
             for (uint32_t r = 0; r < rows; r++) for (uint32_t j = ptr[r]; j < ptr[r + 1]; j++)
                 for (int w = 0; w < VWORDS; w++)
                     expected[transpose ? idx[j] : r].w[w] ^= input[transpose ? r : idx[j]].w[w];
-            if (transpose) spmv_engine_run_trans_packed(engine, &data, cb, rf);
-            else spmv_engine_run_packed(engine, &data, cb, rf);
+            if (transpose) spmv_engine_run_trans_packed(engine, &data, cb, format);
+            else spmv_engine_run_packed(engine, &data, cb, format);
             GPU(cudaMemcpy(actual.data(), dy, n * sizeof(v_t), cudaMemcpyDeviceToHost));
-            CHECK(memcmp(actual.data(), expected.data(), n * sizeof(v_t)) == 0);
+            return memcmp(actual.data(), expected.data(), n * sizeof(v_t)) == 0;
+        };
+        for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++)
+            CHECK(matches_oracle(mode, transpose));
+        if (indexed && !idx.empty()) {
+            // Point every tile at the last row (empty in every shape). That
+            // stays in bounds, but every kernel that reads the index now
+            // credits all nonzeros to that row, so a pass here would mean
+            // the index was never used.
+            std::vector<uint32_t> wrong(tile_words, rows - 1);
+            GPU(cudaMemcpy(dc + words, wrong.data(), tile_words * 4, cudaMemcpyHostToDevice));
+            for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++)
+                CHECK(!matches_oracle(mode, transpose));
         }
         spmv_engine_free(engine); GPU(cudaFree(dr)); GPU(cudaFree(dc));
     }
@@ -146,17 +181,21 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape, bool prime_empt
 
 int main(int argc, char **argv) {
     test_codecs();
+    test_tile_rows();
     if (argc > 1 && strcmp(argv[1], "--host-only") == 0) {
         printf("PASS packed CSR host codecs\n"); return 0;
     }
     GPU(cudaSetDevice(0));
-    test_matrix(4097, 2053, 0, false);
-    test_matrix(4097, 2053, 0, true);  // 256-item tiles after empty autotune
-    test_matrix(257, 2053, 1, false);  // 1024-item tiles
-    test_matrix(129, 2053, 2, false);  // 2048-item tiles
-    test_matrix(137, 19, 3, false);   // no nonzeros
-    test_matrix(301, 1u << 24, 4, false);  // full 24-bit column range
-    printf("PASS packed CSR: VBITS=%d, 4 formats, 3 gather modes, both directions, 6 shapes\n", VBITS);
+    for (bool indexed : {false, true}) {
+        test_matrix(4097, 2053, 0, false, indexed);
+        test_matrix(4097, 2053, 0, true, indexed);  // an empty first block must not fix the tuning
+        test_matrix(257, 2053, 1, false, indexed);  // 1024-item tiles
+        test_matrix(129, 2053, 2, false, indexed);  // 2048-item tiles
+        test_matrix(137, 19, 3, false, indexed);   // no nonzeros
+        test_matrix(301, 1u << 24, 4, false, indexed);  // full 24-bit range
+    }
+    printf("PASS packed CSR: VBITS=%d, both directions, with and without tile index "
+           "(a wrong index is detected)\n", VBITS);
 }
 
 /* One CUDA translation unit: lanczos_gpu_core.h contains device definitions

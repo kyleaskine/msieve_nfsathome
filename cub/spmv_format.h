@@ -8,6 +8,29 @@
 #define SPMV_ROW_GROUP 128u
 #define SPMV_ROWS_U32 0u
 #define SPMV_ROWS_BASE16 1u
+#define SPMV_ROWS_TILE_INDEX 2u
+#define SPMV_TILE_NNZ 512u
+
+/* An optional uint32 row index follows the column indices (word-aligned).
+   Entry t identifies the row containing nonzero t * SPMV_TILE_NNZ. */
+static inline size_t spmv_tile_row_bytes(uint64_t nnz) {
+    return (size_t)((nnz + SPMV_TILE_NNZ - 1) / SPMV_TILE_NNZ) *
+           sizeof(uint32_t);
+}
+
+static inline size_t spmv_col_words(uint64_t nnz, uint32_t col_bytes) {
+    return (size_t)((nnz * col_bytes + 3) / sizeof(uint32_t));
+}
+
+static inline void spmv_pack_tile_rows(uint32_t *out, const uint32_t *ptr,
+                                      uint32_t rows) {
+    uint32_t row = 0;
+    for (uint64_t j = 0; j < ptr[rows]; j += SPMV_TILE_NNZ) {
+        while (ptr[row + 1] <= j)
+            ++row;
+        *out++ = row;
+    }
+}
 
 /* BASE16: one (absolute base, byte offset) uint32 pair per group of 128
    pointers, followed by relative offsets. Offset bit 0 selects uint32
