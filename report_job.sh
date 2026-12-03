@@ -177,6 +177,47 @@ eval "$(awk '
                     guess = 1; break
                 }
         }
+        # A target the merge could not reach got the densest cycles it could
+        # make (since 2026-12-02): "target density N is out of reach: ...
+        # stopping at density D" holds for N and every target above it.  It
+        # counts from the filtering run that wrote the cycles the LA used:
+        # the last one before it to write this density ("writing cycles for
+        # target density N", or "trying target density N" on the large-dataset
+        # path, which merges each density on its own), else just the last one.
+        # An attempt followed by "matrix not dense enough, retrying" was
+        # thrown away, and its stop with it.
+        if (dens) {
+            sel = dens; w = 0
+            for (i = start; i >= 1; i--)
+                if (line[i] ~ ("(writing cycles for|trying) target density " sel "$")) { w = i; break }
+            for (fr = (w ? w : start); fr >= 1; fr--)
+                if (line[fr] ~ /commencing relation filtering/) break
+            if (fr >= 1) {
+                for (to = fr + 1; to < start && line[to] !~ /commencing relation filtering/; to++) ;
+                for (i = fr; i < to; i++)
+                    if (line[i] ~ ("trying target density " sel "$")) break
+                if (i < to) {
+                    fr = i
+                    for (i = fr + 1; i < to && line[i] !~ /trying target density/; i++) ;
+                    to = i
+                }
+                best = -1; pend = 0
+                for (i = fr; i <= to; i++) {
+                    s = (i < to ? line[i] : "")
+                    if (i == to || s ~ /commencing full merge/) {
+                        if (pend && pt <= sel && pt >= best) { best = pt; bd = pd }
+                        pend = 0
+                    }
+                    if (s ~ /matrix not dense enough, retrying/) pend = 0
+                    if (s ~ /target density [0-9.]+ is out of reach: .* stopping at density [0-9.]+/) {
+                        match(s, /target density [0-9.]+/); pt = fnum(substr(s, RSTART, RLENGTH))
+                        match(s, /stopping at density [0-9.]+/); pd = fnum(substr(s, RSTART, RLENGTH))
+                        pend = 1
+                    }
+                }
+                if (best >= 0) dens = bd
+            }
+        }
 
         # factors: the trailing block.  "c" = composite cofactor (driver.c), i.e.
         # the number is NOT fully factored -- keep the line and say so.

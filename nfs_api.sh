@@ -95,7 +95,7 @@ nfsq_parse() {
 
 # nfsq_why CODE: why a request failed, after nfsq_parse of its reply
 nfsq_why() {
-    if [ "$1" = 000 ]; then
+    if [ "${1:-000}" = 000 ]; then
         echo "no reply from $NFSQ_URL"
     elif [ -n "${J_error:-}" ]; then
         echo "HTTP $1: $J_error"

@@ -354,6 +354,60 @@ static int set_merge_cycle_targets(msieve_obj *obj, uint32 min_cycles,
 }
 
 /*--------------------------------------------------------------------*/
+/* The spare cycles at a pause of the full merge (the active heap
+   empty) are num_cycles - target_cycles. Merging an ideal removes a
+   relation set and the ideal, and burying or activating one only
+   moves it between the counts target_cycles adds up, so the spare
+   cycles change only when a relation set grows past MAX_RELSET_SIZE
+   and is thrown away, one each time. Nothing gives them back (beyond
+   an ideal whose relation sets were all thrown away), and once a
+   pause finds fewer cycles than the target, the density check never
+   runs again: the merge activates more ideals, but merging them
+   removes as many cycles as they took off the target. It goes on
+   merging the heaviest ideals left, throwing away ever more relation
+   sets, and ends with ~1% of the cycles it needs ("too few cycles",
+   in 18% of the filtering runs in NFS@Home logs, never close).
+
+   So while the target density is ahead, the merge stops at a pause
+   whose spare cycles are fewer than MERGE_STOP_STEPS times the most
+   any of the last MERGE_LOSS_PAUSES steps used, counting at least one
+   (so that a pause with none to spare stops even when no step has lost
+   any yet): those cycles still make a matrix, only less dense than
+   asked for. This is a heuristic: a step that loses more than that
+   at once still collapses as before (near the end of the
+   105__871_13m1 merge, steps lost a steady 540-730 each). A larger
+   fixed margin would not help, because early steps lose next to
+   nothing: it would stop a merge with little to spare long before
+   the density it could have reached */
+
+#define MERGE_STOP_STEPS 4
+#define MERGE_LOSS_PAUSES 8
+
+typedef struct {
+	uint32 seen;                       /* pauses recorded */
+	uint32 last;                       /* spare cycles at the last one */
+	uint32 loss[MERGE_LOSS_PAUSES];    /* used by the steps before it */
+} merge_spare_t;
+
+/* record the spare cycles at a pause, and return the most any of the
+   last MERGE_LOSS_PAUSES steps used */
+
+static uint32 merge_spare_update(merge_spare_t *s, uint32 spare) {
+
+	uint32 i;
+	uint32 worst = 0;
+
+	if (s->seen > 0)
+		s->loss[(s->seen - 1) % MERGE_LOSS_PAUSES] =
+				s->last > spare ? s->last - spare : 0;
+	s->seen++;
+	s->last = spare;
+	for (i = 0; i < MERGE_LOSS_PAUSES; i++)
+		worst = MAX(worst, s->loss[i]);
+	return worst;
+}
+
+/*--------------------------------------------------------------------*/
 /* The end of a merge, once its cycles are compacted into
    merge->relset_array[0, num_cycles): sort them by weight, keep the
    lightest target_cycles, and report on them. Returns nonzero if they
@@ -608,7 +662,10 @@ static int32 merge_full_core(msieve_obj *obj, merge_t *merge,
 	merge_aux_t *aux;
 	uint32 next_target = 0;
 	int32 status = 0;
+	merge_spare_t spare_log;
+	uint32 spare, worst_loss;
 
+	memset(&spare_log, 0, sizeof(spare_log));
 	*num_early = 0;
 	logprintf(obj, "commencing full merge\n");
 
@@ -704,6 +761,22 @@ static int32 merge_full_core(msieve_obj *obj, merge_t *merge,
 				}
 				if (avg_cycle_weight >= targets[next_target])
 					break;
+
+				/* stop short of the target rather than
+				   collapse (merge_spare_update above) */
+
+				spare = num_cycles - target_cycles;
+				worst_loss = merge_spare_update(&spare_log, spare);
+				if ((uint64)spare < (uint64)MERGE_STOP_STEPS *
+						MAX(worst_loss, 1)) {
+					logprintf(obj, "target density %.0f is out "
+						"of reach: %u spare cycles left, and "
+						"a merge step used up to %u; stopping "
+						"at density %.2f\n",
+						targets[next_target], spare,
+						worst_loss, avg_cycle_weight);
+					break;
+				}
 			}
 
 			/* give up trying to merge a few of the heaviest
@@ -727,7 +800,10 @@ static int32 merge_full_core(msieve_obj *obj, merge_t *merge,
 			/* we cannot form more cycles, so transfer a
 			   few of the lightest unmerged ideals from
 			   the inactive to the active heap, then
-			   recalculate the target matrix size */
+			   recalculate the target matrix size (this
+			   makes the matrix smaller and denser, but
+			   cannot make up for cycles that are short:
+			   see merge_spare_update) */
 
 			for (i = 0; i < 2000; i++) {
 
@@ -803,9 +879,9 @@ static int32 merge_full_core(msieve_obj *obj, merge_t *merge,
 		}
 	}
 
-	/* if the merge ran out of ideals to merge, a separate
-	   merge for each target not yet reached would have ended
-	   in this same state */
+	/* if the merge ran out of ideals to merge or stopped short
+	   of its target, a separate merge for each target not yet
+	   reached would have ended in this same state */
 
 	while (next_target + 1 < num_targets) {
 		logprintf(obj, "saving cycles for target density %.0f\n",
