@@ -5,10 +5,9 @@
       Write DIR/report.txt and DIR/la_defaults.txt and print the report.
   tune_report.py followup DIR SIZE VBITS [FIRST]
       Print "NAME<TAB>ARGS" for the next follow-up run at this size and
-      VBITS, or nothing. The fastest setting that streamed and has neither
-      row16 nor host_check is retried with row16=1, then the faster of the
-      two with host_check=1. When every setting was NOFIT, the leanest one
-      (LEAN: host_check frees a vector) is tried once instead.
+      VBITS, or nothing. Compare row16 and rowbits separately on the fastest
+      streamed baseline, then try host_check on the fastest of the three.
+      If nothing fits, try LEAN, then add rowbits if necessary.
   tune_report.py repeats DIR SIZE PCT [FIRST]
       Print "VBITS<TAB>NAME<TAB>ARGS" for each run at SIZE to repeat: every
       setting run once that is within PCT% of the fastest, overall or at its
@@ -40,8 +39,8 @@ tuned sizes at which no setting fit on the card (nofit). Sizes that failed
 for other reasons, such as host RAM, are listed as failed and do not end
 a rule. msieve -nc2 reads the file from next to its executable, or from
 la_defaults=FILE (common/lanczos/gpu/la_defaults.c): it computes the fit
-ratio from its own plan and applies the rule's single_copy, col24, row16
-and host_check to those of the four not given on the command line.
+ratio from its own plan and applies the rule's single_copy, col24, row16,
+rowbits and host_check to the settings omitted on the command line.
 """
 
 import math
@@ -62,7 +61,7 @@ RAW_SINGLE = frozenset(["single_copy=1"])
 LEAN = "single_copy=1 col24=1 row16=1 host_check=1"
 # the storage flags msieve also takes as =0: the same as leaving them out
 # here (the tune passes la_defaults=0 through bench_la.sh)
-FLAG_NAMES = ("single_copy", "col24", "row16", "host_check")
+FLAG_NAMES = ("single_copy", "col24", "row16", "rowbits", "host_check")
 OFF_FLAGS = frozenset(n + "=0" for n in FLAG_NAMES)
 GPU_MEMORY = re.compile(r"GPU memory: \d+ MB free, \d+ MB for vectors, "
                         r"(\d+) MB for sparse matrix blocks \((\d+) MB needed\)")
@@ -325,30 +324,35 @@ class Tune:
 
     def followup(self, size, vbits):
         configs = self.at(size, vbits)
+        ok = self.ok(size, vbits)
 
         def tried(args):
             return any(c.args == args for c in configs)
 
         # nothing fit on the card: host_check frees a vector, which can
         # leave enough room to stream
-        lean = frozenset(LEAN.split())
         statuses = {c.status for c in configs if c.args is not None}
-        if not self.ok(size, vbits) and "NOFIT" in statuses and not tried(lean):
-            return self.unique_name("single-col24-row16-hc", lean), LEAN
-        bases = [c for c in self.ok(size, vbits)
-                 if (c.streamed or 0) > 0 and "row16=1" not in c.args
-                 and "host_check=1" not in c.args]
+        if not ok and "NOFIT" in statuses:
+            for name, args in (("single-col24-row16-hc", LEAN),
+                               ("single-col24-row16-hc-rowbits", LEAN + " rowbits=1")):
+                flags = frozenset(args.split())
+                if not tried(flags):
+                    return self.unique_name(name, flags), args
+        bases = [c for c in ok if (c.streamed or 0) > 0 and
+                 c.args.isdisjoint({"row16=1", "rowbits=1", "host_check=1"})]
         if not bases:
             return None
         base = max(bases, key=lambda c: c.mean)
-        row16 = base.args | {"row16=1"}
-        if not tried(row16):
-            return (self.unique_name(base.setting + "-row16", row16),
-                    with_flag(base.args_str, "row16"))
-        top = base
-        for c in self.ok(size, vbits):
-            if c.args == row16 and c.mean > base.mean:
-                top = c
+        layouts = {base.args}
+        for flag in ("row16", "rowbits"):
+            if flag == "rowbits" and "tile_index=0" in base.args:
+                continue
+            args = base.args | {flag + "=1"}
+            if not tried(args):
+                return (self.unique_name(base.setting + "-" + flag, args),
+                        with_flag(base.args_str, flag))
+            layouts.add(args)
+        top = max((c for c in ok if c.args in layouts), key=lambda c: c.mean)
         check = top.args | {"host_check=1"}
         if tried(check):
             return None
@@ -586,7 +590,7 @@ def write_defaults(tune, choice, wins):
         "# tools/tune_la.sh installs it next to ./msieve in its source tree (build",
         "# that with recommended_vbits); elsewhere, copy it next to the msieve",
         "# executable or pass -nc2 la_defaults=FILE. msieve then computes the fit ratio and",
-        "# applies the matching rule's single_copy, col24, row16 and host_check",
+        "# applies the matching rule's single_copy, col24, row16, rowbits and host_check",
         "# to those not given on the command line (=1 or =0); la_defaults=0",
         "# turns this off. Only rules for msieve's VBITS on the same GPU apply.",
         "#",

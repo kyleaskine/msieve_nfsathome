@@ -4,11 +4,13 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #define SPMV_ROW_GROUP 128u
 #define SPMV_ROWS_U32 0u
 #define SPMV_ROWS_BASE16 1u
 #define SPMV_ROWS_TILE_INDEX 2u
+#define SPMV_ROWS_BITS 4u
 #define SPMV_TILE_NNZ 512u
 
 /* An optional uint32 row index follows the column indices (word-aligned).
@@ -32,6 +34,22 @@ static inline void spmv_pack_tile_rows(uint32_t *out, const uint32_t *ptr,
     }
 }
 
+/* Each row is a run of one bits terminated by a zero. Nonzero j in
+   row r is at bit j + r. The sum can exceed uint32_t even though
+   both inputs fit. Padding bits are set to one. */
+static inline size_t spmv_rowbits_bytes(uint64_t nnz, uint32_t rows) {
+    return (size_t)((nnz + rows + 31) / 32) * sizeof(uint32_t);
+}
+
+static inline void spmv_pack_rowbits(uint32_t *out, const uint32_t *ptr,
+                                    uint32_t rows) {
+    memset(out, 0xff, spmv_rowbits_bytes(ptr[rows], rows));
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint64_t end = (uint64_t)ptr[r + 1] + r;
+        out[end / 32] &= ~(1u << (end % 32));
+    }
+}
+
 /* BASE16: one (absolute base, byte offset) uint32 pair per group of 128
    pointers, followed by relative offsets. Offset bit 0 selects uint32
    instead of uint16 for a group spanning more than 65535 nonzeros.
@@ -44,6 +62,12 @@ static inline size_t spmv_row_groups(uint32_t rows) {
 /* payload of one group of count pointers, padded to four bytes */
 static inline size_t spmv_row16_payload_bytes(size_t count, int wide) {
     return (count * (wide ? 4 : 2) + 3) & ~(size_t)3;
+}
+
+/* Full groups already end on a word boundary. Only the tail can pad. */
+static inline size_t spmv_row16_min_bytes(uint32_t rows) {
+    return 8 * spmv_row_groups(rows) +
+           spmv_row16_payload_bytes((size_t)rows + 1, 0);
 }
 
 static inline size_t spmv_row16_bytes(const uint32_t *ptr, uint32_t rows) {
@@ -107,6 +131,36 @@ static inline void spmv_pack_rows(void *out, const uint32_t *ptr, uint32_t rows)
 #define SPMV_FORMAT_INLINE static inline
 #endif
 
+/* word is nonzero. */
+SPMV_FORMAT_INLINE uint32_t spmv_first_set(uint32_t word) {
+#if defined(__CUDA_ARCH__)
+    return (uint32_t)__ffs(word) - 1;
+#elif defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctz(word);
+#else
+    uint32_t bit = 0;
+    while (!(word & 1u)) {
+        ++bit;
+        word >>= 1;
+    }
+    return bit;
+#endif
+}
+
+/* Decode the row pointers once for the existing SpMV autotuner. */
+static inline void spmv_unpack_rowbits(uint32_t *out, const uint32_t *data,
+                                      uint32_t rows) {
+    uint32_t word = 0, ends = rows ? ~data[0] : 0;
+    out[0] = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        while (!ends)
+            ends = ~data[++word];
+        const uint64_t bit = (uint64_t)word * 32 + spmv_first_set(ends);
+        out[r + 1] = (uint32_t)(bit - r);
+        ends &= ends - 1;
+    }
+}
+
 SPMV_FORMAT_INLINE uint32_t spmv_row16_value(const uint32_t *data,
         uint32_t base, uint32_t offset, uint32_t row) {
     const uint32_t *payload = data + (offset >> 2);
@@ -167,6 +221,89 @@ template<unsigned FORMAT> struct spmv_row_cursor {
             offset = data[2 * (size_t)group + 1];
         }
         return spmv_row16_value(data, base, offset, row);
+    }
+};
+
+struct spmv_rowbits_cursor {
+    const uint32_t *data;
+    uint32_t word, bits, bit, nonzero;
+
+    SPMV_CURSOR_INLINE spmv_rowbits_cursor(const uint32_t *p,
+                                           uint32_t row, uint32_t j)
+        : data(p), word((uint32_t)(((uint64_t)j + row) / 32)), bits(p[word]),
+          bit((j + row) % 32), nonzero(j) {}
+
+    // Locate a nonzero in order, skipping whole words of delimiters.
+    SPMV_CURSOR_INLINE uint32_t at(uint32_t target) {
+        uint32_t count = target - nonzero;
+        if (count != 0) {
+            uint32_t remaining = bits & (0xfffffffeu << bit);
+            uint32_t available = popcount(remaining);
+            while (count > available) {
+                count -= available;
+                remaining = bits = data[++word];
+                available = popcount(remaining);
+            }
+            bit = select(remaining, count);
+            nonzero = target;
+        }
+        return (uint32_t)((uint64_t)word * 32 + bit - target);
+    }
+
+    // End of the current row's nonzeros, capped at the tile end. The
+    // cursor is left at the last nonzero so the next seek does not
+    // rescan a row that spans many words.
+    SPMV_CURSOR_INLINE uint32_t segment_end(uint32_t limit) {
+        const uint32_t stop = limit - nonzero;
+        uint32_t done = 0;
+        uint32_t next = word;
+        uint32_t current = bits;
+        uint32_t shift = bit;
+        while (true) {
+            const uint32_t ends = ~current >> shift;
+            const uint32_t run = ends ? spmv_first_set(ends) : 32 - shift;
+            if (run >= stop - done) {
+                word = next;
+                bits = current;
+                bit = shift + stop - done - 1;
+                nonzero = limit - 1;
+                return limit;
+            }
+            done += run;
+            if (run > 0) {
+                word = next;
+                bits = current;
+                bit = shift + run - 1;
+            }
+            if (ends) {
+                nonzero += done - 1;
+                return nonzero + 1;
+            }
+            current = data[++next];
+            shift = 0;
+        }
+    }
+
+private:
+    SPMV_CURSOR_INLINE static uint32_t popcount(uint32_t value) {
+#if defined(__CUDA_ARCH__)
+        return (uint32_t)__popc(value);
+#else
+        uint32_t count = 0;
+        for (; value; value &= value - 1)
+            ++count;
+        return count;
+#endif
+    }
+
+    SPMV_CURSOR_INLINE static uint32_t select(uint32_t value, uint32_t count) {
+#if defined(__CUDA_ARCH__)
+        return __fns(value, 0, (int)count);
+#else
+        while (value && --count)
+            value &= value - 1;
+        return value ? spmv_first_set(value) : 32;
+#endif
     }
 };
 #undef SPMV_CURSOR_INLINE

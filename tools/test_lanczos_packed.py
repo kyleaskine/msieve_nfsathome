@@ -70,7 +70,7 @@ def make_job(directory):
 
 
 def run(binary, prefix, options, restart=False, dump_interval=10000000,
-        expect_transfers=None):
+        expect_transfers=None, expect_all_rowbits=False, block_nnz=200000):
     log = Path(str(prefix) + ".log")
     command = [str(binary), "-s", str(prefix), "-l", str(log), "-t", "2",
                "-i", str(prefix.parent / "worktodo.ini"),
@@ -81,7 +81,7 @@ def run(binary, prefix, options, restart=False, dump_interval=10000000,
     # smaller ranges can stop growing because of its integer 5/4 scaling.
     # la_defaults=0: no tuned storage flags from a la_defaults.txt next to
     # the binary, so each case runs exactly the layout it names.
-    command += ["-nc2", f"skip_matbuild=1 la_defaults=0 block_nnz=200000 "
+    command += ["-nc2", f"skip_matbuild=1 la_defaults=0 block_nnz={block_nnz} "
                 f"dump_interval={dump_interval} " + options]
     output = prefix.parent / (prefix.name + ".out")
     with output.open("wb") as stream:
@@ -100,6 +100,9 @@ def run(binary, prefix, options, restart=False, dump_interval=10000000,
     logged = log.read_text(errors="replace")
     text = output.read_text(errors="replace") + logged
     assert "error:" not in text and "lanczos error" not in text, output
+    if expect_all_rowbits:
+        blocks = re.search(r"SpMV row bitstream: ([1-9]\d*)/(\d+) blocks", logged)
+        assert blocks and int(blocks[1]) == int(blocks[2]), log
     verify_dependencies(Path(str(prefix) + ".mat"), Path(str(prefix) + ".dep"))
     if expect_transfers is not None:
         summaries = re.findall(
@@ -117,6 +120,7 @@ def run(binary, prefix, options, restart=False, dump_interval=10000000,
                 products = int(halted) + 1  # includes initial B*x
             assert int(summaries[0][2]) == products - 3, summaries
     print(f"PASS full solve and independent dependency check: {prefix.name}", flush=True)
+    return logged
 
 
 def copy_checkpoint(source, destination):
@@ -146,38 +150,57 @@ def main():
     make_job(directory)
     matrix = directory / "synthetic.mat"
     make_matrix(matrix)
-    options = "single_copy=1 col24=1 row16=1 host_check=1 stream_frac=0.6 stream_slots=3"
+    streamed = "single_copy=1 col24=1 host_check=1 stream_frac=0.6 stream_slots=3"
+    baseline_options = "single_copy=1 stream_frac=0.5 stream_slots=2"
 
     def case(name):
         prefix = directory / name
         Path(str(prefix) + ".mat").symlink_to(matrix)
         return prefix
 
-    run(binary, case("new-full"), options, expect_transfers=True)
-
     # A complete 80k-row solve leaves checkpoints near 20k, 40k and 60k.
     # Its backup is the 40k snapshot, independent of how fast the GPU runs.
     # Resuming with a 60k interval produces a later snapshot before completion.
     # Both intervals are multiples of the 10k integrity-check cadence.
     original = case("original-full")
-    run(baseline, original, "single_copy=1 stream_frac=0.5 stream_slots=2",
-        dump_interval=20000)
-    resumed = case("new-restart")
-    old_dim = copy_checkpoint(Path(str(original) + ".bak.chk"),
-                              Path(str(resumed) + ".chk"))
-    assert 39000 <= old_dim < 50000, "unexpected fixture checkpoint cadence"
-    run(binary, resumed, options, restart=True, dump_interval=60000,
-        expect_transfers=True)
-    final = case("original-restart")
-    new_dim = copy_checkpoint(Path(str(resumed) + ".chk"), Path(str(final) + ".chk"))
-    assert old_dim < new_dim < 70000, "new executable did not advance the checkpoint"
-    run(baseline, final, "single_copy=1 stream_frac=0.5 stream_slots=2", restart=True)
+    run(baseline, original, baseline_options, dump_interval=20000)
+    for name, storage in (("row16", "row16=1"),
+                          ("rowbits", "rowbits=1 tile_index=1")):
+        options = f"{streamed} {storage}"
+        expect_all_rowbits = name == "rowbits"
+        run(binary, case(f"{name}-full"), options, expect_transfers=True,
+            expect_all_rowbits=expect_all_rowbits)
+        resumed = case(f"{name}-restart")
+        old_dim = copy_checkpoint(Path(str(original) + ".bak.chk"),
+                                  Path(str(resumed) + ".chk"))
+        assert 39000 <= old_dim < 50000, "unexpected fixture checkpoint cadence"
+        run(binary, resumed, options, restart=True, dump_interval=60000,
+            expect_transfers=True, expect_all_rowbits=expect_all_rowbits)
+        final = case(f"original-restart-from-{name}")
+        new_dim = copy_checkpoint(Path(str(resumed) + ".chk"),
+                                  Path(str(final) + ".chk"))
+        assert old_dim < new_dim < 70000, "new executable did not advance the checkpoint"
+        run(baseline, final, baseline_options, restart=True)
 
     run(binary, case("two-copy"),
         "col24=1 row16=1 host_check=1 stream_frac=0.5 stream_slots=2",
         expect_transfers=True)
     run(binary, case("resident"), "single_copy=1 col24=1 row16=1",
         expect_transfers=False)
+    run(binary, case("rowbits-two-copy"),
+        "single_copy=0 col24=1 rowbits=1 tile_index=1 stream_frac=0.5 stream_slots=2",
+        expect_transfers=True, expect_all_rowbits=True)
+    run(binary, case("rowbits-resident"),
+        "single_copy=1 col24=1 rowbits=1 tile_index=1",
+        expect_transfers=False, expect_all_rowbits=True)
+
+    # The first block exceeds 31 entries per row. The shorter last block
+    # uses row bits, while row16 keeps the first block compressed.
+    mixed = run(binary, case("rowbits-mixed"),
+        "single_copy=1 col24=1 rowbits=1 row16=1 tile_index=1",
+        block_nnz=2600000, expect_transfers=False)
+    assert "SpMV row bitstream: 1/2 blocks" in mixed, mixed
+    assert "2/2 with compressed rows" in mixed, mixed
     print("PASS all packed Lanczos integration checks", flush=True)
 
 

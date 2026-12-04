@@ -22,7 +22,8 @@ extern "C" {
 #define LA_COL24 2u
 #define LA_ROW16 4u
 #define LA_HOST_CHECK 8u
-#define LA_ALL_FLAGS 15u
+#define LA_ROWBITS 16u
+#define LA_ALL_FLAGS (LA_SINGLE_COPY | LA_COL24 | LA_ROW16 | LA_HOST_CHECK | LA_ROWBITS)
 
 #define LA_DEFAULTS_FILE "la_defaults.txt"
 #define LA_DEFAULTS_MAX_RULES 64

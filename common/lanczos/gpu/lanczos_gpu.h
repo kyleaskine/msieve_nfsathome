@@ -30,10 +30,10 @@ typedef struct {
 	uint32 blocksize;
 	uint32 start;                   /* first col (row for the transpose) */
 	CUdeviceptr col_entries;        /* uint32 or packed 24-bit indices */
-	CUdeviceptr row_entries;        /* raw or grouped relative pointers */
+	CUdeviceptr row_entries;        /* raw/grouped pointers or row bitstream */
 
 	/* column indices, then the tile row index if row_format has
-	   SPMV_ROWS_TILE_INDEX, then the row pointers at row_offset (in
+	   SPMV_ROWS_TILE_INDEX, then the row data at row_offset (in
 	   bytes, a multiple of 256), in host memory while the matrix is
 	   set up; for streamed blocks it stays there, pinned */
 	uint8 *host_data;

@@ -30,7 +30,7 @@
 #   -m PCT    rerun close results (default 3; 0 = never): after each size,
 #             every setting within PCT% of the fastest there, overall or
 #             at its VBITS, runs once more if another is that close too
-#   -P        no row16/host_check follow-ups
+#   -P        skip row16, rowbits and host_check follow-ups
 #   -r DIR    only rewrite DIR/report.txt and DIR/la_defaults.txt from
 #             DIR/results.tsv (an earlier or interrupted tune), then exit;
 #             installs la_defaults.txt only with -L
@@ -38,10 +38,9 @@
 #             there (default: this source tree; "none" to skip)
 #
 # Follow-ups: at each size and VBITS where a setting streamed, the fastest
-# one that streamed is run again with row16=1, then the faster of those two
-# with host_check=1 (those two only pay once the matrix streams). Where every
-# setting was NOFIT, single_copy=1 col24=1 row16=1 host_check=1 is tried
-# once: host_check frees a vector, which can leave room to stream.
+# eligible baseline is run again with row16=1 and rowbits=1 separately, then
+# the fastest of the three with host_check=1. When nothing fits, try
+# single_copy=1 col24=1 row16=1 host_check=1, then add rowbits if necessary.
 #
 # Sizes that need more RAM or disk than is available are skipped, and a
 # run whose matrix cannot fit on the card even when streamed is stopped and
@@ -327,7 +326,7 @@ trap 'exit 143' TERM
     lscpu | grep -E 'Model name|^CPU\(s\)'
     uname -r
     echo "sizes: $sizes; VBITS: $vbits; window ${window}s, warmup ${warmup}s, -t $threads"
-    echo "reruns within ${rerun_pct}%; row16/host_check follow-ups: $([ "$followups" = 1 ] && echo yes || echo no)"
+    echo "reruns within ${rerun_pct}%; row16/rowbits/host_check follow-ups: $([ "$followups" = 1 ] && echo yes || echo no)"
     for c in $configs; do echo "setting $c: ${SETTING[$c]:-(defaults)}"; done
 } 2>&1 | tee -a "$out/environment.txt"
 
@@ -467,6 +466,13 @@ run_setting() {
         log "  the kernel killed $(( oom1 - oom0 )) process(es) for lack of memory during this run"
         [ "$st" = FAIL ] && st=NORAM
     fi
+    # A prebuilt binary (-B) may silently ignore rowbits. Only credit it
+    # with a rowbits measurement when at least one block used the format.
+    if [[ $st == OK && " ${SETTING[$c]} " == *" rowbits=1 "* ]] &&
+       ! grep -Eq 'SpMV row bitstream: [1-9][0-9]*/' "$out/job/$run/msieve.log"; then
+        log "  skipping rowbits measurement: no block reported using it"
+        st=SKIP
+    fi
     # msieve's GPU memory plan: MB for the sparse blocks, MB they need
     gblocks=- gneed=-
     if [ -n "$run" ]; then
@@ -521,10 +527,9 @@ for spec in $sizes; do
         for c in $configs; do
             run_setting "$label" "$ncols" "$weight" "$v" "$c"
         done
-        # the fastest setting that streamed with row16, then the faster
-        # of those two with host_check (tools/tune_report.py followup)
+        # Compare both row formats on the same base before trying host_check.
         [ "$followups" = 1 ] || continue
-        for step in 1 2; do
+        for step in 1 2 3; do
             f=$(python3 -I "$report_py" followup "$out" "$label" "$v" "$first_row") || break
             [ -n "$f" ] || break
             SETTING[${f%%$'\t'*}]=${f#*$'\t'}

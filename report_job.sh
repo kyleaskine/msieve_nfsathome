@@ -11,28 +11,33 @@
 #                  more than once; files are concatenated in order -- use this
 #                  when the Lanczos run happened on a remote box and you have
 #                  its log separately.
-#   -c             also mark the job COMPLETED, with postprocessor
-#                  "NAME: p58 * p67 * p108" (the factor sizes from the log),
-#                  once its log is linked; only if every factor is prime
+#   -s             leave the job's status alone.  Otherwise, once its log is
+#                  linked and every factor in the log is prime, the job is
+#                  marked COMPLETED with postprocessor "NAME: p58 * p67 * p108"
+#                  (the factor sizes from the log), unless it already is
+#   -c             marks it COMPLETED too: the default since 2026-12-03, and
+#                  accepted so older commands still work
 #   -g NAME        override the GPU name (default: parsed from the log)
-#   -n             don't upload anything, just print the post
-#   -p NAME        the name for -c (default: the job's postprocessor field, up
-#                  to any colon)
+#   -n             don't upload anything (or change the status), just print
+#                  the post
+#   -p NAME        the name for the postprocessor field (default: the job's
+#                  postprocessor field, up to any colon)
 #   -q QUEUE       the job's queue: 14e, 15e, 15e_small, 16e, 16e_small or
 #                  cuda (default: look for JOBNAME in all of them)
 #   -r             upload the log even if the job already has one, and point
 #                  the job at the new copy
 #   -t             check the API key: look the job up, show its status, exit
-#   -u URL         use this pastebin URL instead of uploading
+#   -u URL         use this pastebin URL instead of uploading (the status is
+#                  then left alone)
 #   -h             help
 #
 # The log goes through the NFS@Home queue API
 # (https://escatter11.fullerton.edu/nfs/queue_api.md), which also sets the
 # job's pastebin field, so the status pages link to it.  If the job already
 # has a log, the post links that one and nothing is uploaded (-r replaces it).
-# With -c, that and the status and postprocessor fields are all a finished
-# job needs.  The API key goes in ~/.config/nfsq/key, mode 600 (see
-# nfs_api.sh).
+# That and the status and postprocessor fields, which it also sets (unless
+# -s), are all a finished job needs.  The API key goes in ~/.config/nfsq/key,
+# mode 600 (see nfs_api.sh).
 
 set -uo pipefail
 
@@ -43,7 +48,8 @@ GPU_OVERRIDE=""
 NO_PASTE=0
 TEST_KEY=0
 REPLACE=0
-COMPLETE=0
+COMPLETE=1
+ASKED=0
 POSTPROC=""
 QUEUE=""
 PASTE_URL=""
@@ -56,7 +62,8 @@ need_arg() { [ "$1" -ge 2 ] || { echo "$2 needs an argument (see -h)" >&2; exit 
 while [ $# -gt 0 ]; do
     case "$1" in
         -f) need_arg $# -f; LOGS+=("$2"); shift 2 ;;
-        -c) COMPLETE=1; shift ;;
+        -c) ASKED=1; shift ;;
+        -s) COMPLETE=0; shift ;;
         -g) need_arg $# -g; GPU_OVERRIDE="$2"; shift 2 ;;
         -p) need_arg $# -p; POSTPROC="$2"; shift 2 ;;
         -q) need_arg $# -q; QUEUE="$2"; shift 2 ;;
@@ -69,9 +76,19 @@ while [ $# -gt 0 ]; do
         *)  JOB="$1"; shift ;;
     esac
 done
-if [ "$COMPLETE" -eq 1 ] && { [ "$NO_PASTE" -eq 1 ] || [ -n "$PASTE_URL" ]; }; then
-    echo "-c needs the log linked through the API, so not with -n or -u" >&2
+if [ "$ASKED" -eq 1 ] && [ "$COMPLETE" -eq 0 ]; then
+    echo "-c marks the job COMPLETED and -s leaves it alone; give one of them" >&2
     exit 1
+fi
+if [ "$NO_PASTE" -eq 1 ] || [ -n "$PASTE_URL" ]; then
+    if [ "$ASKED" -eq 1 ]; then
+        echo "-c needs the log linked through the API, so not with -n or -u" >&2
+        exit 1
+    fi
+    COMPLETE=0
+    [ -n "$PASTE_URL" ] &&
+        echo "note: with -u the log is not linked through the API, so the job's status" \
+             "is left alone" >&2
 fi
 
 # ---- job name -------------------------------------------------------------
@@ -262,11 +279,11 @@ done
 
 # ---- pastebin -------------------------------------------------------------
 # Sets PASTE_URL, and JOB_POSTPROC for -c.  Messages go to stderr.
-JOB_POSTPROC=""
+JOB_POSTPROC="" JOB_STATUS=""
 upload() {
     nfsq_load_key || return 1
     nfsq_find "$JOB" "$QUEUE" || return 1
-    JOB_POSTPROC=${N_postprocessor:-}
+    JOB_POSTPROC=${N_postprocessor:-} JOB_STATUS=${N_status:-}
     if [ -n "${N_pastebin:-}" ] && [ "$REPLACE" -eq 0 ]; then
         PASTE_URL=$(nfsq_paste_url "$N_pastebin")
         echo "note: $JOB already has a log ($PASTE_URL), so nothing was uploaded;" \
@@ -301,8 +318,13 @@ upload() {
     PASTE_URL=$J_url
 }
 
-# ---- mark the job completed (-c) --------------------------------------------
+# ---- mark the job completed (unless -s) --------------------------------------
 complete() {
+    # a postprocessor set by hand is kept
+    if [ "$JOB_STATUS" = 4 ]; then
+        echo "$JOB is already COMPLETED, postprocessor \"$JOB_POSTPROC\"; left as it is" >&2
+        return 0
+    fi
     if [ -z "$FACTORS" ] || [ "$COMPOSITE" -eq 1 ]; then
         echo "not marking $JOB completed: the log does not show it fully factored" >&2
         return 1

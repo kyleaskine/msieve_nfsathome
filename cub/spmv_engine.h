@@ -35,8 +35,8 @@ typedef void (*spmv_engine_run_func)(void * e,
 typedef void (*spmv_engine_run_packed_func)(void *e, spmv_data_t *data,
 				uint32_t col_bytes, uint32_t row_format);
 
-/* Optional: the row_format flags (SPMV_ROWS_TILE_INDEX) the packed entry
-   points accept. Engines that do not export it get no flags. */
+/* Optional row capabilities (SPMV_ROWS_TILE_INDEX, SPMV_ROWS_BITS).
+   Engines that do not export this function get no optional capabilities. */
 typedef uint32_t (*spmv_engine_row_flags_func)(void);
 
 /* optional: kernel for the gather products (spmv_engine_run) */

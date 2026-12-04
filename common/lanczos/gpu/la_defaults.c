@@ -21,6 +21,7 @@ static const struct {
 	{ "single_copy", LA_SINGLE_COPY },
 	{ "col24", LA_COL24 },
 	{ "row16", LA_ROW16 },
+	{ "rowbits", LA_ROWBITS },
 	{ "host_check", LA_HOST_CHECK },
 };
 #define NUM_FLAG_ARGS (sizeof(flag_args) / sizeof(flag_args[0]))

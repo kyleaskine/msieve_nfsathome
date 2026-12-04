@@ -430,7 +430,7 @@ static void pack_matrix_block(block_row_t *b,
 	   row counts; the compressed row encoder writes its own padding. */
 	memset(b->host_data + (size_t)num_entries * b->col_bytes, 0,
 		b->row_offset - (size_t)num_entries * b->col_bytes);
-	row_entries = row_format == SPMV_ROWS_BASE16 ?
+	row_entries = row_format != SPMV_ROWS_U32 ?
 		(uint32 *)xcalloc((size_t)num_rows + 1, sizeof(uint32)) :
 		(uint32 *)(b->host_data + b->row_offset);
 	if (row_format == SPMV_ROWS_U32)
@@ -490,8 +490,12 @@ static void pack_matrix_block(block_row_t *b,
 			exit(-1);
 		}
 		spmv_pack_rows(b->host_data + b->row_offset, row_entries, num_rows);
-		free(row_entries);
 	}
+	else if (row_format == SPMV_ROWS_BITS)
+		spmv_pack_rowbits((uint32 *)(b->host_data + b->row_offset),
+				row_entries, num_rows);
+	if (row_format != SPMV_ROWS_U32)
+		free(row_entries);
 
 	b->num_rows = num_rows;
 	b->num_cols = col_max - col_min;
@@ -647,6 +651,7 @@ typedef struct {
 	uint32 *row_format;
 	uint32 *col_bytes;
 	uint32 col24;
+	uint32 rowbits;
 	uint32 tile_index;      /* SPMV_ROWS_TILE_INDEX or 0 */
 
 	uint8 *streamed;        /* PLACE_STREAM only */
@@ -705,6 +710,13 @@ static void plan_add_block(block_plan_t *plan, uint32 start, uint32 size,
 	plan->nnz[n] = nnz;
 	plan->row_bytes[n] = ((size_t)num_rows + 1) * sizeof(uint32);
 	plan->row_format[n] = SPMV_ROWS_U32 | plan->tile_index;
+	if (plan->rowbits && num_rows > 0) {
+		size_t bytes = spmv_rowbits_bytes(nnz, num_rows);
+		if (bytes < plan->row_bytes[n]) {
+			plan->row_bytes[n] = bytes;
+			plan->row_format[n] = SPMV_ROWS_BITS | plan->tile_index;
+		}
+	}
 	plan->col_bytes[n] = spmv_col_bytes(plan->col24, size);
 	plan->bytes[n] = block_bytes(nnz, plan->col_bytes[n],
 				plan->row_bytes[n], plan->tile_index);
@@ -879,9 +891,13 @@ static void plan_compressed_rows(packed_matrix_t *p, block_plan_t *plan,
 	uint32 *ptr = (uint32 *)xmalloc(((size_t)MAX(p->nrows, p->ncols) + 1) * sizeof(uint32));
 	(void)num_threads; /* also build without OpenMP */
 	for (k = 0; k < plan->num_blocks; k++) {
-		uint32 i, j, rows;
+		uint32 i, j;
+		uint32 rows = k < plan->num_forward ? p->nrows : p->ncols;
+		/* A bitstream already smaller than an all-narrow row16
+		   array cannot benefit from counting rows again. */
+		if (spmv_row16_min_bytes(rows) >= plan->row_bytes[k])
+			continue;
 		if (k < plan->num_forward) {
-			rows = p->nrows;
 			memset(ptr, 0, ((size_t)rows + 1) * sizeof(uint32));
 			for (i = plan->start[k]; i < plan->start[k] + plan->size[k]; i++) {
 				la_col_t *col = p->unpacked_cols + i;
@@ -891,7 +907,6 @@ static void plan_compressed_rows(packed_matrix_t *p, block_plan_t *plan,
 			for (i = 0; i < rows; i++) ptr[i + 1] += ptr[i];
 		}
 		else {
-			rows = p->ncols;
 			ptr[0] = 0;
 			/* Column counts are independent. Parallelize the binary searches
 			   without allocating one full row array per worker. */
@@ -912,8 +927,8 @@ static void plan_compressed_rows(packed_matrix_t *p, block_plan_t *plan,
 		}
 		{
 			size_t bytes = spmv_row16_bytes(ptr, rows);
-			/* Descriptor offsets are uint32. A raw fallback also avoids
-			   expanding unusually dense or tiny pointer arrays. */
+			/* Descriptor offsets are uint32. Keep whichever of
+			   the planned representation and row16 is smaller. */
 			if (bytes < plan->row_bytes[k] && bytes <= UINT32_MAX) {
 				plan->row_bytes[k] = bytes;
 				plan->row_format[k] = SPMV_ROWS_BASE16 |
@@ -1045,7 +1060,7 @@ static size_t sparse_room(msieve_obj *obj, packed_matrix_t *p,
 
 /*-------------------------------------------------------------------*/
 static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
-			block_plan_t *plan) {
+			block_plan_t *plan, uint32 use_rowbits) {
 
 	uint32 i;
 	gpudata_t *d = (gpudata_t *)p->extra;
@@ -1063,7 +1078,20 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 	plan->mode = PLACE_RESIDENT;
 	plan->max_slots = NUM_STREAM_SLOTS;
 	plan->col24 = d->col24;
-
+	plan->rowbits = use_rowbits;
+	if (plan->rowbits && (!plan->tile_index ||
+	    !(d->spmv_row_flags & SPMV_ROWS_BITS) ||
+	    d->spmv_engine_run_packed == NULL ||
+	    (d->single_copy && d->spmv_engine_run_trans_packed == NULL))) {
+		if (nc2_flag(obj, "rowbits") == 1) {
+			logprintf(obj, "error: rowbits=1 requires tile_index and "
+					"an SpMV engine with row bitstream support\n");
+			exit(-1);
+		}
+		logprintf(obj, "la_defaults: skipping rowbits because the tile "
+				"index or engine bitstream support is unavailable\n");
+		plan->rowbits = 0;
+	}
 	/* every block's extent and size, forward and (two-copy)
 	   transpose; gpu_matrix_init builds exactly these */
 
@@ -1088,22 +1116,26 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 			segscan, plan->num_blocks, SEGSCAN_MAX_ROW_MEAN,
 			plan->num_blocks - segscan);
 	}
-	if (d->col24 || d->row16) {
+	if (d->col24 || d->row16 || plan->rowbits) {
 		size_t saved = 0;
-		uint32 columns = 0, rows = 0;
+		uint32 columns = 0, row16 = 0, rowbits = 0;
 		for (i = 0; i < plan->num_blocks; i++) {
 			uint32 nrows = i < plan->num_forward ? p->nrows : p->ncols;
+			uint32 format = plan->row_format[i] & ~SPMV_ROWS_TILE_INDEX;
 			saved += block_bytes(plan->nnz[i], 4,
 					((size_t)nrows + 1) * sizeof(uint32),
 					plan->tile_index) - plan->bytes[i];
 			columns += plan->col_bytes[i] == 3;
-			rows += (plan->row_format[i] & ~SPMV_ROWS_TILE_INDEX) ==
-							SPMV_ROWS_BASE16;
+			row16 += format == SPMV_ROWS_BASE16;
+			rowbits += format == SPMV_ROWS_BITS;
 		}
 		logprintf(obj, "packed CSR: %u/%u blocks with 24-bit columns, "
 			"%u/%u with compressed rows; %.1f MiB saved across all blocks\n",
-			columns, plan->num_blocks, rows, plan->num_blocks,
+			columns, plan->num_blocks, row16 + rowbits, plan->num_blocks,
 			(double)saved / 1048576);
+		if (plan->rowbits)
+			logprintf(obj, "SpMV row bitstream: %u/%u blocks\n",
+					rowbits, plan->num_blocks);
 	}
 
 	if (plan->tile_index) {
@@ -1811,7 +1843,7 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			gpudata_t *d, uint32 *given_out) {
 
 	/* the storage flags (LA_*) to use. Each of single_copy, col24,
-	   row16 and host_check can be set on the command line (=1 or =0);
+	   row16, rowbits and host_check can be set on the command line (=1 or =0);
 	   the others come from la_defaults.txt, written by
 	   tools/tune_la.sh for this card: the rule for this matrix's fit
 	   ratio at this VBITS. bench_la.sh passes la_defaults=0, so
@@ -1824,6 +1856,7 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 		{ "single_copy", LA_SINGLE_COPY },
 		{ "col24", LA_COL24 },
 		{ "row16", LA_ROW16 },
+		{ "rowbits", LA_ROWBITS },
 		{ "host_check", LA_HOST_CHECK },
 	};
 	uint32 i, given = 0, on = 0, kind;
@@ -1889,22 +1922,21 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			if (t->rules[k].other[0])
 				logprintf(obj, "la_defaults: not applying "
 					"\"%s\" from that rule: only single_copy, "
-					"col24, row16 and host_check are\n",
+					"col24, row16, rowbits and host_check are\n",
 					t->rules[k].other);
 		}
 		else {
-			/* past the tuned sizes, where nothing fit on the card:
-			   try what takes the least GPU memory */
+			/* Preserve the fallback for sizes outside the measured rules. */
 			char nofit[80] = "";
 
-			tuned = LA_ALL_FLAGS;
+			tuned = LA_SINGLE_COPY | LA_COL24 | LA_ROW16 | LA_HOST_CHECK;
 			la_flags_text(tuned, text, sizeof(text));
 			if (t->nofit > 0)
 				snprintf(nofit, sizeof(nofit), " (nothing fit on "
 					"the card from fit ratio %.2f)", t->nofit);
 			logprintf(obj, "la_defaults: warning: beyond the tuned "
-				"sizes in %s%s; trying the settings that use the "
-				"least GPU memory: %s\n", path, nofit, text);
+				"sizes in %s%s; trying the fallback settings: %s\n",
+				path, nofit, text);
 		}
 		if (given) {
 			for (i = 0, text[0] = 0; i < sizeof(opts) / sizeof(opts[0]); i++) {
@@ -2036,7 +2068,7 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	CUDA_TRY(cuMemAlloc(&d->gpu_scratch, VBITS * sizeof(v_t)))
 
 	/* the storage options: single_copy (only A on the card, not A^T),
-	   col24, row16 and host_check, as given on the command line (=1 or
+	   col24, row16, rowbits and host_check, as given on the command line (=1 or
 	   =0), the rest from the settings tuned for this card and matrix
 	   (la_defaults.txt), else off */
 
@@ -2214,7 +2246,7 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 
 	/* set up the matrix on the card, streaming what doesn't fit */
 
-	plan_matrix(obj, p, &plan);
+	plan_matrix(obj, p, &plan, (on & LA_ROWBITS) != 0);
 	gpu_matrix_init(p, &plan);
 	setup_schedule(obj, p, &plan);
 	plan_free(&plan);
