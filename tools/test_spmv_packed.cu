@@ -47,6 +47,271 @@ static void test_codecs() {
     CHECK(spmv_col_bytes(0, 100) == 4);
 }
 
+static uint32_t colbits_pattern(uint32_t idx, uint32_t mask) {
+    if (idx == 0) return 0u;
+    if (idx == 1) return mask;
+    if (idx == 2) return 1u & mask;
+    if (idx == 3) return (mask - 1u) & mask;
+    uint32_t x = idx ^ 0x9e3779b9u;
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    x *= 0xc2b2ae35u;
+    x ^= x >> 16;
+    return x & mask;
+}
+
+__global__ void decode_colbits_all_kernel(const uint32_t * __restrict__ packed,
+                                          uint32_t * __restrict__ out,
+                                          uint32_t nnz, uint32_t bits,
+                                          uint32_t mask) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < nnz)
+        out[idx] = spmv_colbits_at(packed, idx, bits, mask);
+}
+
+__global__ void decode_colbits_packed_kernel(const uint32_t * __restrict__ packed,
+                                             uint32_t * __restrict__ out,
+                                             uint32_t nnz, uint32_t bits,
+                                             uint32_t mask) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < nnz)
+        out[idx] = spmv_colbits_at_packed(packed, idx, bits, mask);
+}
+
+__global__ void decode_colbits_indexed_kernel(const uint32_t * __restrict__ packed,
+                                              const uint32_t * __restrict__ indices,
+                                              uint32_t * __restrict__ out,
+                                              uint32_t count, uint32_t bits,
+                                              uint32_t mask) {
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < count)
+        out[tid] = spmv_colbits_at_packed(packed, indices[tid], bits, mask);
+}
+
+static void test_colbits_host() {
+    // Bit-width boundaries across 0..UINT32_MAX, including exact powers of two.
+    CHECK(spmv_col_bits(0u) == 1u);
+    CHECK(spmv_col_bits(1u) == 1u);
+    CHECK(spmv_col_bits(2u) == 1u);
+    CHECK(spmv_col_bits(3u) == 2u);
+    CHECK(spmv_col_bits(4u) == 2u);
+    CHECK(spmv_col_bits(5u) == 3u);
+    for (uint32_t b = 1; b <= 31; ++b) {
+        uint32_t pow2 = 1u << b;
+        CHECK(spmv_col_bits(pow2) == b);
+        CHECK(spmv_col_bits(pow2 + 1u) == b + 1u);
+        CHECK(spmv_col_mask(b) == ((b == 31) ? 0x7fffffffu : ((1u << b) - 1u)));
+    }
+    CHECK(spmv_col_bits(UINT32_MAX) == 32u);
+    CHECK(spmv_col_mask(0u) == 0u);
+    CHECK(spmv_col_mask(32u) == UINT32_MAX);
+    CHECK(spmv_col_mask(64u) == UINT32_MAX);
+
+    // nnz == 0 safety and 32-bit passthrough word counts.
+    for (uint32_t b : {0u, 1u, 16u, 20u, 31u, 32u}) {
+        CHECK(spmv_colbits_words(0, b) == 0);
+        spmv_colbits_packer_t empty;
+        spmv_colbits_packer_init(&empty, nullptr, b);
+        CHECK(spmv_colbits_packer_finish(&empty) == 0);
+    }
+    CHECK(spmv_colbits_words(137, 32) == 137);
+
+    // Host pack/decode across all bit widths 1..32 and boundary counts,
+    // verifying uninitialized buffer overwrite, +1 zero word, idempotent
+    // finish, overflow rejection, and no OOB store. Uses colbits_pattern()
+    // exclusively so the shared random_word() stream stays identical for
+    // test_rowbits() and test_matrix().
+    for (uint32_t bits = 1; bits <= 32; ++bits) {
+        const uint32_t mask = spmv_col_mask(bits);
+        for (uint32_t nnz : {1u, 2u, 3u, 31u, 32u, 33u, 63u, 64u, 65u, 129u, 513u}) {
+            const size_t words = spmv_colbits_words(nnz, bits);
+            CHECK(words > 0);
+            std::vector<uint32_t> values(nnz);
+            for (uint32_t j = 0; j < nnz; ++j)
+                values[j] = colbits_pattern(j, mask);
+            std::vector<uint32_t> packed(words + 2, 0xdeadbeefu);
+            spmv_colbits_packer_t packer;
+            spmv_colbits_packer_init(&packer, packed.data(), bits);
+            for (uint32_t j = 0; j < nnz; ++j)
+                spmv_colbits_packer_push(&packer, values[j]);
+            CHECK(spmv_colbits_packer_finish(&packer) == words);
+            CHECK(!packer.overflow);
+            // A second finish call must be a no-op and never write past words.
+            CHECK(spmv_colbits_packer_finish(&packer) == words);
+            // Trailing +1 padding word must be zeroed for 1..31 bits, and
+            // sentinel words past spmv_colbits_words must remain untouched.
+            if (bits < 32)
+                CHECK(packed[words - 1] == 0u);
+            CHECK(packed[words] == 0xdeadbeefu);
+            CHECK(packed[words + 1] == 0xdeadbeefu);
+            for (uint32_t j = 0; j < nnz; ++j)
+                CHECK(spmv_colbits_at_host(packed.data(), j, bits, mask) == values[j]);
+
+            // Array wrapper parity against streaming packer.
+            std::vector<uint32_t> packed2(words + 1, 0xfeedfaceu);
+            CHECK(spmv_pack_colbits(packed2.data(), values.data(), nnz, bits) == 0);
+            CHECK(packed2[words] == 0xfeedfaceu);
+            CHECK(memcmp(packed.data(), packed2.data(), words * sizeof(uint32_t)) == 0);
+        }
+        // Out-of-range column index (mask + 1) must be rejected, not truncated.
+        if (bits < 32) {
+            uint32_t bad_vals[3] = {0u, mask + 1u, 1u};
+            std::vector<uint32_t> out(spmv_colbits_words(3, bits) + 1, 0u);
+            spmv_colbits_packer_t bad;
+            spmv_colbits_packer_init(&bad, out.data(), bits);
+            for (uint32_t v : bad_vals)
+                spmv_colbits_packer_push(&bad, v);
+            CHECK(bad.overflow == 1);
+            CHECK(spmv_colbits_packer_finish(&bad) == 0);
+            CHECK(spmv_pack_colbits(out.data(), bad_vals, 3, bits) == -1);
+        }
+    }
+    uint32_t zero_val = 0u;
+    CHECK(spmv_pack_colbits(&zero_val, &zero_val, 1, 0) == -1);
+    CHECK(spmv_colbits_at_host(&zero_val, 0, 0, 0) == 0u);
+}
+
+static void test_colbits_gpu() {
+    // Round-trip parity across original values, host decoder, and GPU decoder
+    // (including bits == 32 passthrough without a +1 padding word, and bits == 0),
+    // with exact device allocations so compute-sanitizer --tool memcheck catches
+    // any out-of-bounds read.
+    {
+        uint32_t *d_out = nullptr;
+        uint32_t host_out = 0x12345678u;
+        GPU(cudaMalloc(&d_out, sizeof(uint32_t)));
+        decode_colbits_all_kernel<<<1, 1>>>(nullptr, d_out, 1, 0, 0);
+        GPU(cudaGetLastError());
+        GPU(cudaMemcpy(&host_out, d_out, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CHECK(host_out == 0u);
+        GPU(cudaFree(d_out));
+    }
+    for (uint32_t bits : {1u, 2u, 10u, 16u, 19u, 20u, 21u, 24u, 25u, 31u, 32u}) {
+        const uint32_t mask = spmv_col_mask(bits);
+        for (uint32_t nnz : {1u, 2u, 31u, 32u, 33u, 64u, 65u, 513u, 4099u}) {
+            const size_t words = spmv_colbits_words(nnz, bits);
+            std::vector<uint32_t> values(nnz), packed(words, 0xffffffffu), gpu_out(nnz, 0u);
+            bool saw_straddle = false;
+            for (uint32_t j = 0; j < nnz; ++j) {
+                values[j] = colbits_pattern(j, mask);
+                uint32_t shift = (uint32_t)(((uint64_t)j * bits) & 31ULL);
+                if (shift + bits > 32u)
+                    saw_straddle = true;
+            }
+            // Every width < 32 that does not divide 32 must exercise
+            // word-straddling indices once nnz >= 32.
+            if (bits < 32u && nnz >= 32u && (32u % bits) != 0)
+                CHECK(saw_straddle);
+            CHECK(spmv_pack_colbits(packed.data(), values.data(), nnz, bits) == 0);
+            for (uint32_t j = 0; j < nnz; ++j)
+                CHECK(spmv_colbits_at_host(packed.data(), j, bits, mask) == values[j]);
+
+            uint32_t *d_packed = nullptr, *d_out = nullptr;
+            GPU(cudaMalloc(&d_packed, words * sizeof(uint32_t)));
+            GPU(cudaMalloc(&d_out, (size_t)nnz * sizeof(uint32_t)));
+            GPU(cudaMemcpy(d_packed, packed.data(), words * sizeof(uint32_t),
+                           cudaMemcpyHostToDevice));
+            int blocks = (int)((nnz + 255u) / 256u);
+            decode_colbits_all_kernel<<<blocks, 256>>>(d_packed, d_out, nnz, bits, mask);
+            GPU(cudaGetLastError());
+            GPU(cudaMemcpy(gpu_out.data(), d_out, (size_t)nnz * sizeof(uint32_t),
+                           cudaMemcpyDeviceToHost));
+            CHECK(gpu_out[0] == values[0]);
+            CHECK(gpu_out[nnz - 1] == values[nnz - 1]);
+            for (uint32_t j = 0; j < nnz; ++j)
+                CHECK(gpu_out[j] == values[j]);
+            if (bits < 32u) {
+                GPU(cudaMemset(d_out, 0xff, (size_t)nnz * sizeof(uint32_t)));
+                decode_colbits_packed_kernel<<<blocks, 256>>>(d_packed, d_out, nnz, bits, mask);
+                GPU(cudaGetLastError());
+                GPU(cudaMemcpy(gpu_out.data(), d_out, (size_t)nnz * sizeof(uint32_t),
+                               cudaMemcpyDeviceToHost));
+                for (uint32_t j = 0; j < nnz; ++j)
+                    CHECK(gpu_out[j] == values[j]);
+            }
+            GPU(cudaFree(d_out));
+            GPU(cudaFree(d_packed));
+        }
+    }
+}
+
+static void test_colbits_4g(bool use_gpu, bool require_gpu = false) {
+    // Real > 2^32 bit-offset test: nnz = 200,000,000, bits = 22 ->
+    // max bit_off = 4.4e9 (> 2^32 = 4.2949e9), ~550 MB packed buffer.
+    // Run last in GPU mode so smaller packed-CSR matrix tests always run
+    // first; if another GPU job leaves < ~550 MB free VRAM, skip the device
+    // upload with a notice unless --require-4g was requested.
+    const uint32_t nnz  = 200000000u;
+    const uint32_t bits = 22u;
+    const uint32_t mask = spmv_col_mask(bits);
+    const size_t words  = spmv_colbits_words(nnz, bits);
+    CHECK((uint64_t)(nnz - 1u) * bits > (1ULL << 32));
+    uint32_t *d_packed = nullptr;
+    if (use_gpu) {
+        cudaError_t alloc_err = cudaMalloc(&d_packed, words * sizeof(uint32_t));
+        if (alloc_err == cudaErrorMemoryAllocation && !require_gpu) {
+            cudaGetLastError();
+            printf("SKIP >2^32-bit colbits GPU probe (insufficient free VRAM)\n");
+            return;
+        }
+        GPU(alloc_err);
+    }
+
+    std::vector<uint32_t> packed(words, 0xffffffffu);
+    spmv_colbits_packer_t packer;
+    spmv_colbits_packer_init(&packer, packed.data(), bits);
+    for (uint32_t j = 0; j < nnz; ++j)
+        spmv_colbits_packer_push(&packer, colbits_pattern(j, mask));
+    CHECK(spmv_colbits_packer_finish(&packer) == words);
+    CHECK(!packer.overflow);
+    CHECK(packed[words - 1] == 0u);
+
+    // Probe start [0, 4096), across the 2^32-bit boundary, and end [nnz-4096, nnz).
+    const uint32_t cross = (uint32_t)((1ULL << 32) / bits);
+    std::vector<uint32_t> probes;
+    probes.reserve(12288);
+    for (uint32_t j = 0; j < 4096u; ++j)
+        probes.push_back(j);
+    for (uint32_t j = cross - 2048u; j < cross + 2048u; ++j)
+        probes.push_back(j);
+    for (uint32_t j = nnz - 4096u; j < nnz; ++j)
+        probes.push_back(j);
+
+    bool saw_high_straddle = false;
+    for (uint32_t idx : probes) {
+        uint64_t bit_off = (uint64_t)idx * bits;
+        if (bit_off > (1ULL << 32) && ((uint32_t)(bit_off & 31ULL) + bits > 32u))
+            saw_high_straddle = true;
+        CHECK(spmv_colbits_at_host(packed.data(), idx, bits, mask) ==
+              colbits_pattern(idx, mask));
+    }
+    CHECK(saw_high_straddle);
+
+    if (!use_gpu)
+        return;
+
+    uint32_t *d_probes = nullptr, *d_out = nullptr;
+    const uint32_t count = (uint32_t)probes.size();
+    std::vector<uint32_t> gpu_out(count, 0u);
+    GPU(cudaMalloc(&d_probes, (size_t)count * sizeof(uint32_t)));
+    GPU(cudaMalloc(&d_out, (size_t)count * sizeof(uint32_t)));
+    GPU(cudaMemcpy(d_packed, packed.data(), words * sizeof(uint32_t),
+                   cudaMemcpyHostToDevice));
+    GPU(cudaMemcpy(d_probes, probes.data(), (size_t)count * sizeof(uint32_t),
+                   cudaMemcpyHostToDevice));
+    decode_colbits_indexed_kernel<<<(count + 255u) / 256u, 256>>>(
+            d_packed, d_probes, d_out, count, bits, mask);
+    GPU(cudaGetLastError());
+    GPU(cudaMemcpy(gpu_out.data(), d_out, (size_t)count * sizeof(uint32_t),
+                   cudaMemcpyDeviceToHost));
+    for (uint32_t i = 0; i < count; ++i)
+        CHECK(gpu_out[i] == colbits_pattern(probes[i], mask));
+    GPU(cudaFree(d_out));
+    GPU(cudaFree(d_probes));
+    GPU(cudaFree(d_packed));
+}
+
 static void test_tile_rows() {
     // Leading, interior and trailing empty rows, a split long row,
     // an exact boundary, and a final partial tile.
@@ -201,13 +466,23 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape,
 }
 
 int main(int argc, char **argv) {
+    bool host_only = false, run_host_4g = false, require_4g = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--host-only") == 0) host_only = true;
+        else if (strcmp(argv[i], "--4g") == 0) run_host_4g = true;
+        else if (strcmp(argv[i], "--require-4g") == 0) require_4g = true;
+    }
     test_codecs();
+    test_colbits_host();
     test_tile_rows();
     test_rowbits();
-    if (argc > 1 && strcmp(argv[1], "--host-only") == 0) {
+    if (host_only) {
+        if (run_host_4g)
+            test_colbits_4g(false);
         printf("PASS packed CSR host codecs\n"); return 0;
     }
     GPU(cudaSetDevice(0));
+    test_colbits_gpu();
     for (bool indexed : {false, true}) {
         test_matrix(4097, 2053, 0, false, indexed);
         test_matrix(4097, 2053, 0, true, indexed);  // an empty first block must not fix the tuning
@@ -216,6 +491,7 @@ int main(int argc, char **argv) {
         test_matrix(137, 19, 3, false, indexed);   // no nonzeros
         test_matrix(301, 1u << 24, 4, false, indexed);  // full 24-bit range
     }
+    test_colbits_4g(true, require_4g);
     printf("PASS packed CSR: VBITS=%d, both directions, with and without tile index "
            "(a wrong index is detected)\n", VBITS);
 }
