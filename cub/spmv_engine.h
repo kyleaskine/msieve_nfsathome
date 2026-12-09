@@ -28,11 +28,13 @@ typedef void (*spmv_engine_free_func)(void * e);
 typedef void (*spmv_engine_run_func)(void * e,
 				spmv_data_t * spmv_data);
 
-/* Optional new entry points; the original struct and functions keep their
-   ABI for external engines. col_bytes is 3 or 4; row_format is from
-   spmv_format.h and can include the tile-index flag. Both products use
-   the same packed representation. */
-typedef void (*spmv_engine_run_packed_func)(void *e, spmv_data_t *data,
+/* Optional packed CSR entry points (without removed BASE16/row16); the
+   original struct and functions keep their ABI for external engines.
+   col_bytes is 3 or 4; row_format is from spmv_format.h and can include
+   the tile-index flag. Renamed from spmv_engine_run_packed so older
+   msieve binaries that assume BASE16 support detect the ABI change at
+   startup instead of failing at the first SpMV after matrix build. */
+typedef void (*spmv_engine_run_csr_func)(void *e, spmv_data_t *data,
 				uint32_t col_bytes, uint32_t row_format);
 
 /* Optional row capabilities (SPMV_ROWS_TILE_INDEX, SPMV_ROWS_BITS).

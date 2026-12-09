@@ -20,7 +20,6 @@ static const struct {
 } flag_args[] = {
 	{ "single_copy", LA_SINGLE_COPY },
 	{ "col24", LA_COL24 },
-	{ "row16", LA_ROW16 },
 	{ "rowbits", LA_ROWBITS },
 	{ "host_check", LA_HOST_CHECK },
 };
@@ -54,9 +53,12 @@ static void copy_text(char *dst, size_t size, const char *src) {
 }
 
 /*-------------------------------------------------------------------*/
-unsigned la_flags_from_args(const char *args, char *other, size_t other_size) {
+static unsigned parse_flags(const char *args, char *other, size_t other_size,
+			int *saw_row16) {
 
 	unsigned flags = 0;
+	unsigned explicit_rowbits = 0;
+	int legacy_row16_on = 0;
 	size_t used = 0;
 
 	if (other_size > 0)
@@ -80,10 +82,18 @@ unsigned la_flags_from_args(const char *args, char *other, size_t other_size) {
 				break;
 		}
 		if (i < NUM_FLAG_ARGS) {
+			if (flag_args[i].flag == LA_ROWBITS)
+				explicit_rowbits = 1;
 			if (args[len - 1] == '1')
 				flags |= flag_args[i].flag;
 			else
 				flags &= ~flag_args[i].flag;
+		}
+		else if (len == 7 && strncmp(args, "row16=", 6) == 0 &&
+			 (args[6] == '0' || args[6] == '1')) {
+			/* Backward-compatibility alias: row16=1 -> rowbits=1
+			   (unless rowbits was set explicitly); row16=0 is a no-op */
+			legacy_row16_on = (args[6] == '1');
 		}
 		else if (used + len + 2 <= other_size) {
 			if (used > 0)
@@ -94,7 +104,20 @@ unsigned la_flags_from_args(const char *args, char *other, size_t other_size) {
 		}
 		args += len;
 	}
+	if (!explicit_rowbits && legacy_row16_on) {
+		flags |= LA_ROWBITS;
+		if (saw_row16 != NULL)
+			*saw_row16 = 1;
+	}
+	else if (saw_row16 != NULL) {
+		*saw_row16 = 0;
+	}
 	return flags;
+}
+
+unsigned la_flags_from_args(const char *args, char *other, size_t other_size) {
+
+	return parse_flags(args, other, other_size, NULL);
 }
 
 /*-------------------------------------------------------------------*/
@@ -204,8 +227,8 @@ int la_defaults_read(la_defaults_t *t, const char *path,
 			r->high = strtod(rest, &end);	/* reads "inf" too */
 			if (end == rest)
 				continue;
-			r->flags = la_flags_from_args(end, r->other,
-						sizeof(r->other));
+			r->flags = parse_flags(end, r->other,
+						sizeof(r->other), &r->saw_row16);
 			t->num_rules++;
 		}
 		else if (strcmp(key, "nofit") == 0 && section == vbits) {

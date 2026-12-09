@@ -164,7 +164,7 @@ def main():
     # Both intervals are multiples of the 10k integrity-check cadence.
     original = case("original-full")
     run(baseline, original, baseline_options, dump_interval=20000)
-    for name, storage in (("row16", "row16=1"),
+    for name, storage in (("u32rows", "rowbits=0"),
                           ("rowbits", "rowbits=1 tile_index=1")):
         options = f"{streamed} {storage}"
         expect_all_rowbits = name == "rowbits"
@@ -183,9 +183,9 @@ def main():
         run(baseline, final, baseline_options, restart=True)
 
     run(binary, case("two-copy"),
-        "col24=1 row16=1 host_check=1 stream_frac=0.5 stream_slots=2",
+        "col24=1 host_check=1 stream_frac=0.5 stream_slots=2",
         expect_transfers=True)
-    run(binary, case("resident"), "single_copy=1 col24=1 row16=1",
+    run(binary, case("resident"), "single_copy=1 col24=1",
         expect_transfers=False)
     run(binary, case("rowbits-two-copy"),
         "single_copy=0 col24=1 rowbits=1 tile_index=1 stream_frac=0.5 stream_slots=2",
@@ -194,13 +194,26 @@ def main():
         "single_copy=1 col24=1 rowbits=1 tile_index=1",
         expect_transfers=False, expect_all_rowbits=True)
 
-    # The first block exceeds 31 entries per row. The shorter last block
-    # uses row bits, while row16 keeps the first block compressed.
+    # The first block exceeds 31 entries per row and falls back to raw uint32
+    # row pointers, while the shorter last block uses row bits.
     mixed = run(binary, case("rowbits-mixed"),
-        "single_copy=1 col24=1 rowbits=1 row16=1 tile_index=1",
+        "single_copy=1 col24=1 rowbits=1 tile_index=1",
         block_nnz=2600000, expect_transfers=False)
     assert "SpMV row bitstream: 1/2 blocks" in mixed, mixed
-    assert "2/2 with compressed rows" in mixed, mixed
+    assert "1/2 with compressed rows" in mixed, mixed
+
+    # Deprecated row16=1 CLI compatibility alias -> rowbits=1, plus warning
+    # fallback to raw uint32 rows when tile_index=0 prevents rowbits.
+    aliased = run(binary, case("row16-alias"),
+        "single_copy=1 col24=1 row16=1 host_check=1",
+        expect_transfers=False, expect_all_rowbits=True)
+    assert "aliasing row16=1 to rowbits=1" in aliased, aliased
+    skipped = run(binary, case("row16-notile"),
+        "single_copy=1 col24=1 row16=1 tile_index=0 host_check=1",
+        expect_transfers=False)
+    assert "aliasing row16=1 to rowbits=1" in skipped, skipped
+    assert "warning: row16=1 was aliased to rowbits=1, but tile_index" in skipped, skipped
+    assert "no row compression will be used" in skipped, skipped
     print("PASS all packed Lanczos integration checks", flush=True)
 
 

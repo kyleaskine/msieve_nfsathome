@@ -30,7 +30,7 @@ typedef struct {
 	uint32 blocksize;
 	uint32 start;                   /* first col (row for the transpose) */
 	CUdeviceptr col_entries;        /* uint32 or packed 24-bit indices */
-	CUdeviceptr row_entries;        /* raw/grouped pointers or row bitstream */
+	CUdeviceptr row_entries;        /* raw pointers or row bitstream */
 
 	/* column indices, then the tile row index if row_format has
 	   SPMV_ROWS_TILE_INDEX, then the row data at row_offset (in
@@ -93,8 +93,8 @@ typedef struct {
 	spmv_engine_free_func spmv_engine_free;
 	spmv_engine_run_func spmv_engine_run;
 	spmv_engine_run_func spmv_engine_run_trans;
-	spmv_engine_run_packed_func spmv_engine_run_packed;
-	spmv_engine_run_packed_func spmv_engine_run_trans_packed;
+	spmv_engine_run_csr_func spmv_engine_run_csr;
+	spmv_engine_run_csr_func spmv_engine_run_trans_csr;
 	spmv_engine_set_kernel_func spmv_engine_set_kernel;
 	uint32 spmv_row_flags;		/* row_format flags it accepts */
 	int spmv_kernel;		/* SPMV_KERNEL_* requested */
@@ -107,7 +107,6 @@ typedef struct {
 	uint32 single_copy;
 	uint32 host_check;
 	uint32 col24;
-	uint32 row16;
 
 	/* matrix blocks that don't fit on the card are streamed from
 	   pinned host memory. sched lists them in the order one Lanczos

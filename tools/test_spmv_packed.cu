@@ -14,8 +14,8 @@
 extern "C" void *spmv_engine_init(int *);
 extern "C" void spmv_engine_free(void *);
 extern "C" void spmv_engine_set_kernel(void *, int);
-extern "C" void spmv_engine_run_packed(void *, spmv_data_t *, uint32_t, uint32_t);
-extern "C" void spmv_engine_run_trans_packed(void *, spmv_data_t *, uint32_t, uint32_t);
+extern "C" void spmv_engine_run_csr(void *, spmv_data_t *, uint32_t, uint32_t);
+extern "C" void spmv_engine_run_trans_csr(void *, spmv_data_t *, uint32_t, uint32_t);
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define GPU(x) do { cudaError_t e = (x); if (e != cudaSuccess) { fprintf(stderr, "%s: %s\n", #x, cudaGetErrorString(e)); exit(1); } } while (0)
@@ -27,33 +27,6 @@ static uint64_t random_word() {
 }
 
 static void test_codecs() {
-    for (uint32_t rows : {0u, 1u, 126u, 127u, 128u, 129u, 255u, 256u, 513u}) {
-        std::vector<uint32_t> ptr((size_t)rows + 1);
-        CHECK(spmv_row16_bytes(ptr.data(), rows) == spmv_row16_min_bytes(rows));
-        ptr[0] = 0xf0000000u;
-        for (uint32_t r = 0; r < rows; r++)
-            ptr[r + 1] = ptr[r] + ((r % 129 == 64) ? 70000 : (random_word() % 5));
-        size_t bytes = spmv_row16_bytes(ptr.data(), rows);
-        CHECK(bytes >= spmv_row16_min_bytes(rows));
-        std::vector<uint32_t> packed((bytes + 3) / 4 + 1, 0xdeadbeef);
-        spmv_pack_rows(packed.data(), ptr.data(), rows);
-        CHECK(packed.back() == 0xdeadbeef);
-        // the autotuner sizes its copy from the last header word alone
-        CHECK(spmv_row16_bytes_from_last(rows,
-                packed[2 * spmv_row_groups(rows) - 1]) == bytes);
-        spmv_row_cursor<SPMV_ROWS_BASE16> cursor(packed.data());
-        spmv_row_cursor<SPMV_ROWS_U32> raw(ptr.data());
-        for (uint32_t r = 0; r <= rows; r++) {
-            CHECK(spmv_row16_at(packed.data(), r) == ptr[r]);
-            CHECK(cursor.at(r) == ptr[r]);
-            CHECK(raw.at(r) == ptr[r]);
-        }
-        // Nonmonotone accesses also reload metadata at a group boundary.
-        for (uint32_t j = 0; j < 1024; j++) {
-            uint32_t r = random_word() % (rows + 1);
-            CHECK(cursor.at(r) == ptr[r]);
-        }
-    }
     for (uint32_t count = 0; count < 513; count++) {
         std::vector<uint32_t> encoded((3 * count + 3) / 4 + 1, 0);
         std::vector<uint32_t> values(count);
@@ -162,14 +135,12 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape,
     GPU(cudaMalloc(&dx, input.size() * sizeof(v_t)));
     GPU(cudaMalloc(&dy, input.size() * sizeof(v_t)));
     GPU(cudaMemcpy(dx, input.data(), input.size() * sizeof(v_t), cudaMemcpyHostToDevice));
-    for (uint32_t cb : {4u, 3u}) for (uint32_t rf : {SPMV_ROWS_U32, SPMV_ROWS_BASE16, SPMV_ROWS_BITS}) {
+    for (uint32_t cb : {4u, 3u}) for (uint32_t rf : {SPMV_ROWS_U32, SPMV_ROWS_BITS}) {
         if (rf == SPMV_ROWS_BITS && !indexed) continue;
-        size_t rb = rf == SPMV_ROWS_BASE16 ? spmv_row16_bytes(ptr.data(), rows) :
-                    rf == SPMV_ROWS_BITS ? spmv_rowbits_bytes(ptr.back(), rows) :
+        size_t rb = rf == SPMV_ROWS_BITS ? spmv_rowbits_bytes(ptr.back(), rows) :
                     ptr.size() * 4;
         std::vector<uint32_t> row((rb + 3) / 4, 0);
-        if (rf == SPMV_ROWS_BASE16) spmv_pack_rows(row.data(), ptr.data(), rows);
-        else if (rf == SPMV_ROWS_BITS) spmv_pack_rowbits(row.data(), ptr.data(), rows);
+        if (rf == SPMV_ROWS_BITS) spmv_pack_rowbits(row.data(), ptr.data(), rows);
         else memcpy(row.data(), ptr.data(), rb);
         size_t words = spmv_col_words(idx.size(), cb);
         size_t tile_words = indexed ? spmv_tile_row_bytes(idx.size()) / 4 : 0;
@@ -195,7 +166,7 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape,
             uint32_t *empty;
             GPU(cudaMalloc(&empty, ptr.size() * 4)); GPU(cudaMemset(empty, 0, ptr.size() * 4));
             spmv_data_t zero = data; zero.row_entries = (CUdeviceptr)empty; zero.num_col_entries = 0;
-            spmv_engine_run_packed(engine, &zero, 4, SPMV_ROWS_U32);
+            spmv_engine_run_csr(engine, &zero, 4, SPMV_ROWS_U32);
             GPU(cudaDeviceSynchronize()); GPU(cudaFree(empty));
         }
         auto matches_oracle = [&](int mode, int transpose) {
@@ -207,8 +178,8 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape,
             for (uint32_t r = 0; r < rows; r++) for (uint32_t j = ptr[r]; j < ptr[r + 1]; j++)
                 for (int w = 0; w < VWORDS; w++)
                     expected[transpose ? idx[j] : r].w[w] ^= input[transpose ? r : idx[j]].w[w];
-            if (transpose) spmv_engine_run_trans_packed(engine, &data, cb, format);
-            else spmv_engine_run_packed(engine, &data, cb, format);
+            if (transpose) spmv_engine_run_trans_csr(engine, &data, cb, format);
+            else spmv_engine_run_csr(engine, &data, cb, format);
             GPU(cudaMemcpy(actual.data(), dy, n * sizeof(v_t), cudaMemcpyDeviceToHost));
             return memcmp(actual.data(), expected.data(), n * sizeof(v_t)) == 0;
         };

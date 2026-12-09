@@ -59,13 +59,8 @@ class Decisions(unittest.TestCase):
             d = tune_dir(tmp, rows)
             self.assertIsNone(tune_report.Tune(d).followup("7M", "128"))
             self.assertEqual(tune_report.Tune(d).followup("25M", "128"),
-                             ("single-col24-row16", "single_copy=1 col24=1 row16=1"))
-            rows.append(row("25M", 128, "single-col24-row16", 380,
-                            "single_copy=1 col24=1 row16=1", streamed=500))
-            d = tune_dir(tmp, rows)
-            self.assertEqual(tune_report.Tune(d).followup("25M", "128"),
                              ("single-col24-rowbits", "single_copy=1 col24=1 rowbits=1"))
-            # Neither format improved throughput, even though rowbits fit.
+            # Rowbits did not improve throughput, even though it fit.
             rows.append(row("25M", 128, "single-col24-rowbits", 390,
                             "single_copy=1 col24=1 rowbits=1"))
             d = tune_dir(tmp, rows)
@@ -82,37 +77,42 @@ class Decisions(unittest.TestCase):
                     row("36M", 256, "single-col24", None, "single_copy=1 col24=1")]
             d = tune_dir(tmp, rows)
             self.assertEqual(tune_report.Tune(d).followup("36M", "256"),
-                             ("single-col24-row16-hc",
-                              "single_copy=1 col24=1 row16=1 host_check=1"))
-            rows.append(row("36M", 256, "single-col24-row16-hc", None,
-                            "single_copy=1 col24=1 row16=1 host_check=1"))
+                             ("single-col24-rowbits-hc", tune_report.LEAN))
+            rows.append(row("36M", 256, "single-col24-rowbits-hc", None,
+                            tune_report.LEAN))
+            self.assertIsNone(tune_report.Tune(tune_dir(tmp, rows)).followup("36M", "256"))
+            # if LEAN hit NORAM, dropping rowbits needs more RAM and should not run
+            rows[-1] = row("36M", 256, "single-col24-rowbits-hc", None,
+                           tune_report.LEAN, status="NORAM")
+            self.assertIsNone(tune_report.Tune(tune_dir(tmp, rows)).followup("36M", "256"))
+            # if LEAN was SKIP (e.g. -B prebuilt without rowbits or >31 nnz/row),
+            # fall back to single_copy=1 col24=1 host_check=1
+            rows[-1] = row("36M", 256, "single-col24-rowbits-hc", None,
+                           tune_report.LEAN, status="SKIP")
             self.assertEqual(tune_report.Tune(tune_dir(tmp, rows)).followup("36M", "256"),
-                             ("single-col24-row16-hc-rowbits", tune_report.LEAN + " rowbits=1"))
-            rows.append(row("36M", 256, "single-col24-row16-hc-rowbits", None,
-                            tune_report.LEAN + " rowbits=1"))
+                             ("single-col24-hc", tune_report.LEAN_NO_ROWBITS))
+            rows.append(row("36M", 256, "single-col24-hc", None,
+                            tune_report.LEAN_NO_ROWBITS))
             self.assertIsNone(tune_report.Tune(tune_dir(tmp, rows)).followup("36M", "256"))
             # out of host RAM: host_check would not help
             d = tune_dir(tmp, [row("36M", 256, "single", None, "single_copy=1",
                                    status="NORAM")])
             self.assertIsNone(tune_report.Tune(d).followup("36M", "256"))
 
-    def test_followup_on_top_of_row16_when_it_wins(self):
+    def test_followup_on_top_of_rowbits_when_it_wins(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = tune_dir(tmp, [
                 row("45M", 128, "single-col24", 150, "single_copy=1 col24=1", streamed=9000),
-                row("45M", 128, "single-col24-row16", 170, "single_copy=1 col24=1 row16=1",
-                    streamed=7000),
-                row("45M", 128, "single-col24-rowbits", None, "single_copy=1 col24=1 rowbits=1",
-                    status="SKIP")])
+                row("45M", 128, "single-col24-rowbits", 170, "single_copy=1 col24=1 rowbits=1",
+                    streamed=7000)])
             self.assertEqual(tune_report.Tune(d).followup("45M", "128"),
-                             ("single-col24-row16-hc",
-                              "single_copy=1 col24=1 row16=1 host_check=1"))
+                             ("single-col24-rowbits-hc",
+                              "single_copy=1 col24=1 rowbits=1 host_check=1"))
 
     def test_rowbits_followup_respects_tile_index(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = "single_copy=1 tile_index=0"
-            d = tune_dir(tmp, [row("25M", 128, "single", 100, args, streamed=500),
-                               row("25M", 128, "single-row16", 95, args + " row16=1")])
+            d = tune_dir(tmp, [row("25M", 128, "single", 100, args, streamed=500)])
             self.assertEqual(tune_report.Tune(d).followup("25M", "128"),
                              ("single-hc", args + " host_check=1"))
 
@@ -146,13 +146,13 @@ class Decisions(unittest.TestCase):
             self.assertEqual(getattr(tune_report.Tune(d).winner("7M", "128"), "setting", None), "two")
             # host_check leaves the matrix as it is but streams less
             d = tune_dir(tmp, [
-                row("35M", 128, "row16", 323.3, "single_copy=1 col24=1 row16=1",
+                row("35M", 128, "rowbits", 323.3, "single_copy=1 col24=1 rowbits=1",
                     needed=11988, streamed=7650),
-                row("35M", 128, "row16-hc", 323.4,
-                    "single_copy=1 col24=1 row16=1 host_check=1", needed=11988,
+                row("35M", 128, "rowbits-hc", 323.4,
+                    "single_copy=1 col24=1 rowbits=1 host_check=1", needed=11988,
                     streamed=7294)])
             self.assertEqual(getattr(tune_report.Tune(d).winner("35M", "128"), "setting", None),
-                             "row16-hc")
+                             "rowbits-hc")
 
     def test_vbits_must_run_at_the_largest_size(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,11 +172,11 @@ class Decisions(unittest.TestCase):
 
     def test_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
-            raw, col24, row16 = "single_copy=1", "single_copy=1 col24=1", \
-                "single_copy=1 col24=1 row16=1"
+            raw, col24, rowbits = "single_copy=1", "single_copy=1 col24=1", \
+                "single_copy=1 col24=1 rowbits=1"
             rows = []
             for size, p, winner in (("7M", 0.3, raw), ("14M", 0.6, raw), ("25M", 1.4, col24),
-                                    ("35M", 2.5, col24), ("45M", 4.0, row16)):
+                                    ("35M", 2.5, col24), ("45M", 4.0, rowbits)):
                 rows.append(row(size, 128, "single", 100, raw, blocks=1000, needed=p * 1000))
                 if winner != raw:
                     rows.append(row(size, 128, "w", 200, winner, blocks=1000))
@@ -191,7 +191,7 @@ class Decisions(unittest.TestCase):
                 "rule 0.000 1.000 single_copy=1",
                 "rule 1.000 3.162 single_copy=1 col24=1",
                 # not past 60M, where nothing fit
-                "rule 3.162 9.000 single_copy=1 col24=1 row16=1"])
+                "rule 3.162 9.000 single_copy=1 col24=1 rowbits=1"])
             self.assertIn("nofit 60M 7000000 103.59 9.000 NOFIT", lines)
             self.assertIn("gpu Test GPU", lines)
             self.assertIn("build make all CUDA=120 VBITS=128", lines)
@@ -205,7 +205,7 @@ class Decisions(unittest.TestCase):
                 row("25M", 128, "single-col24", 200, col24, blocks=1000),
                 row("60M", 128, "single", None, "single_copy=1", blocks=1000, needed=9000),
                 row("60M", 128, "single-col24", None, col24),
-                row("60M", 128, "single-col24-row16-hc", None, tune_report.LEAN,
+                row("60M", 128, "single-col24-rowbits-hc", None, tune_report.LEAN,
                     status="NORAM")])
             with contextlib.redirect_stdout(io.StringIO()):
                 tune_report.main(["", "report", str(d)])
@@ -216,10 +216,10 @@ class Decisions(unittest.TestCase):
     def test_followup_replaces_a_flag_set_to_0(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = tune_dir(tmp, [row("45M", 128, "nopack", 150,
-                                   "single_copy=1 col24=1 row16=0 host_check=0",
+                                   "single_copy=1 col24=1 rowbits=0 host_check=0",
                                    streamed=9000)])
             self.assertEqual(tune_report.Tune(d).followup("45M", "128"),
-                             ("nopack-row16", "single_copy=1 col24=1 host_check=0 row16=1"))
+                             ("nopack-rowbits", "single_copy=1 col24=1 host_check=0 rowbits=1"))
 
     def test_install_needs_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -252,6 +252,26 @@ class Decisions(unittest.TestCase):
             tune = tune_report.Tune(d)
             self.assertEqual(getattr(tune.winner("7M", "128"), "args_str", None), "single_copy=1")
             self.assertAlmostEqual(tune.fit_ratio("7M", "128") or 0.0, 2718 / 10161)
+
+    def test_removed_row16_is_listed_but_never_chosen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = tune_dir(tmp, [
+                row("35M", 128, "single", 243.0, "single_copy=1", blocks=6743, needed=17379),
+                row("35M", 128, "single-col24", 315.9, "single_copy=1 col24=1",
+                    blocks=6743, needed=14186),
+                row("35M", 128, "single-col24-row16-hc", 327.4,
+                    "single_copy=1 col24=1 row16=1 host_check=1",
+                    blocks=7277, needed=11988)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                tune_report.main(["", "report", str(d)])
+            self.assertEqual(getattr(tune_report.Tune(d).winner("35M", "128"), "setting", None),
+                             "single-col24")
+            report = (d / "report.txt").read_text()
+            self.assertIn("row16 removed, not chosen", report)
+            defaults = (d / "la_defaults.txt").read_text().splitlines()
+            self.assertEqual([l for l in defaults if l.startswith("rule ")],
+                             ["rule 0.000 inf single_copy=1 col24=1"])
+            self.assertTrue(all("row16" not in l for l in defaults))
 
     def test_unknown_args_are_never_chosen(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -404,11 +424,15 @@ class Reader(unittest.TestCase):
         path = Path(self.tmp.name) / "la_defaults.txt"
         path.write_text("format 1\ngpu G\n\nvbits 256\nrule 0.000 1.000\n"
                         "rule 1.000 2.000 single_copy=1 block_nnz=1000 col24=1\n"
-                        "rule 2.000 inf single_copy=1 col24=0 row16=1\n")
+                        "rule 2.000 3.000 single_copy=1 col24=0 rowbits=1 row16=0\n"
+                        "rule 3.000 4.000 single_copy=1 row16=1 rowbits=0\n"
+                        # compatibility alias: old la_defaults.txt with row16=1 -> rowbits=1
+                        "rule 4.000 inf single_copy=1 row16=1\n")
         # inf: no GPU memory left for the matrix, still in the last rule
-        self.assertEqual(self.read(path, "G", 256, 0.5, 1.5, 3, "inf"), [
+        self.assertEqual(self.read(path, "G", 256, 0.5, 1.5, 2.5, 3.5, 4.5, "inf"), [
             "(msieve defaults: two copies)", "single_copy=1 col24=1 | block_nnz=1000",
-            "single_copy=1 row16=1", "single_copy=1 row16=1"])
+            "single_copy=1 rowbits=1", "single_copy=1",
+            "single_copy=1 rowbits=1", "single_copy=1 rowbits=1"])
         # CUDA's name is cut to 31 characters
         long = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
         path.write_text("format 1\ngpu %s\n\nvbits 128\nrule 0.000 inf single_copy=1\n" % long)
@@ -482,10 +506,9 @@ class Integration(unittest.TestCase):
             # more than 10% apart)
                 "0.02M 128 " + raw: [1000, 3000, 0, 9000, 3000],
                 "0.02M 128 " + col24: [1000, 2300, 0, 9000, 2300],
-                # Rowbits is faster than raw and row16 on the streamed matrix.
+                # Rowbits is faster than raw on the streamed matrix.
                 "0.04M 128 " + raw: [300, 8000, 4000, 8000, 12000],
                 "0.04M 128 " + col24: [400, 8000, 1000, 8000, 9000],
-                "0.04M 128 col24=1 row16=1 single_copy=1": [440, 8000, 500, 8000, 8500],
                 "0.04M 128 col24=1 rowbits=1 single_copy=1": [500, 7600, 350, 8000, 8100],
                 "0.04M 128 col24=1 host_check=1 rowbits=1 single_copy=1":
                     [600, 7600, 0, 8300, 8100],
@@ -514,7 +537,7 @@ class Integration(unittest.TestCase):
                 ("0.02M", "single"), ("0.02M", "single-col24"),
                 ("0.02M", "single"), ("0.02M", "single-col24"),
                 ("0.04M", "single"), ("0.04M", "single-col24"),
-                ("0.04M", "single-col24-row16"), ("0.04M", "single-col24-rowbits"),
+                ("0.04M", "single-col24-rowbits"),
                 ("0.04M", "single-col24-rowbits-hc")]))
             last = next(r for r in rows if r[4] == "single-col24-rowbits-hc")
             self.assertEqual(last[17:20], ["8300", "8100",

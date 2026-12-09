@@ -20,10 +20,9 @@ extern "C" {
 
 #define LA_SINGLE_COPY 1u
 #define LA_COL24 2u
-#define LA_ROW16 4u
 #define LA_HOST_CHECK 8u
 #define LA_ROWBITS 16u
-#define LA_ALL_FLAGS (LA_SINGLE_COPY | LA_COL24 | LA_ROW16 | LA_HOST_CHECK | LA_ROWBITS)
+#define LA_ALL_FLAGS (LA_SINGLE_COPY | LA_COL24 | LA_HOST_CHECK | LA_ROWBITS)
 
 #define LA_DEFAULTS_FILE "la_defaults.txt"
 #define LA_DEFAULTS_MAX_RULES 64
@@ -31,6 +30,7 @@ extern "C" {
 typedef struct {
 	double low, high;       /* low <= fit ratio < high */
 	unsigned flags;
+	int saw_row16;          /* 1 if rule used the deprecated row16=1 alias */
 	char other[256];        /* other arguments in the rule, not applied */
 } la_rule_t;
 

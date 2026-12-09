@@ -27,8 +27,8 @@ extern void *spmv_engine_init(int *vbits);
 extern void spmv_engine_free(void *engine);
 extern void spmv_engine_run(void *engine, spmv_data_t *spmv_data);
 extern void spmv_engine_run_trans(void *engine, spmv_data_t *spmv_data);
-extern void spmv_engine_run_packed(void *, spmv_data_t *, uint32, uint32);
-extern void spmv_engine_run_trans_packed(void *, spmv_data_t *, uint32, uint32);
+extern void spmv_engine_run_csr(void *, spmv_data_t *, uint32, uint32);
+extern void spmv_engine_run_trans_csr(void *, spmv_data_t *, uint32, uint32);
 extern uint32 spmv_engine_row_flags(void);
 extern void spmv_engine_set_kernel(void *engine, int kernel);
 #endif
@@ -484,14 +484,7 @@ static void pack_matrix_block(block_row_t *b,
 				spmv_col_words(num_entries, b->col_bytes);
 		spmv_pack_tile_rows(tiles, row_entries, num_rows);
 	}
-	if (row_format == SPMV_ROWS_BASE16) {
-		if (spmv_row16_bytes(row_entries, num_rows) != b->row_bytes) {
-			printf("error: compressed row pointers differ from the plan\n");
-			exit(-1);
-		}
-		spmv_pack_rows(b->host_data + b->row_offset, row_entries, num_rows);
-	}
-	else if (row_format == SPMV_ROWS_BITS)
+	if (row_format == SPMV_ROWS_BITS)
 		spmv_pack_rowbits((uint32 *)(b->host_data + b->row_offset),
 				row_entries, num_rows);
 	if (row_format != SPMV_ROWS_U32)
@@ -872,75 +865,6 @@ static void plan_trans_blocks(packed_matrix_t *p, block_plan_t *plan) {
 	free(below);
 }
 
-/*-------------------------------------------------------------------*/
-static uint32 row_lower_bound(la_col_t *col, uint32 row) {
-	uint32 lo = 0, hi = col->weight;
-	while (lo < hi) {
-		uint32 mid = lo + (hi - lo) / 2;
-		if (col->data[mid] < row) lo = mid + 1;
-		else hi = mid;
-	}
-	return lo;
-}
-
-static void plan_compressed_rows(packed_matrix_t *p, block_plan_t *plan,
-			uint32 num_threads) {
-	/* Determine exact compressed sizes before choosing residency. Only a
-	   single row-pointer array is needed, even for very large matrices. */
-	uint32 k;
-	uint32 *ptr = (uint32 *)xmalloc(((size_t)MAX(p->nrows, p->ncols) + 1) * sizeof(uint32));
-	(void)num_threads; /* also build without OpenMP */
-	for (k = 0; k < plan->num_blocks; k++) {
-		uint32 i, j;
-		uint32 rows = k < plan->num_forward ? p->nrows : p->ncols;
-		/* A bitstream already smaller than an all-narrow row16
-		   array cannot benefit from counting rows again. */
-		if (spmv_row16_min_bytes(rows) >= plan->row_bytes[k])
-			continue;
-		if (k < plan->num_forward) {
-			memset(ptr, 0, ((size_t)rows + 1) * sizeof(uint32));
-			for (i = plan->start[k]; i < plan->start[k] + plan->size[k]; i++) {
-				la_col_t *col = p->unpacked_cols + i;
-				for (j = 0; j < col->weight && col->data[j] < rows; j++)
-					ptr[col->data[j] + 1]++;
-			}
-			for (i = 0; i < rows; i++) ptr[i + 1] += ptr[i];
-		}
-		else {
-			ptr[0] = 0;
-			/* Column counts are independent. Parallelize the binary searches
-			   without allocating one full row array per worker. */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(num_threads) if(num_threads > 1)
-#endif
-			for (i = 0; i < rows; i++) {
-				la_col_t *col = p->unpacked_cols + i;
-				ptr[i + 1] =
-					row_lower_bound(col, plan->start[k] + plan->size[k]) -
-					row_lower_bound(col, plan->start[k]);
-			}
-			for (i = 0; i < rows; i++) ptr[i + 1] += ptr[i];
-		}
-		if (ptr[rows] != plan->nnz[k]) {
-			printf("error: compressed-row planning count mismatch\n");
-			exit(-1);
-		}
-		{
-			size_t bytes = spmv_row16_bytes(ptr, rows);
-			/* Descriptor offsets are uint32. Keep whichever of
-			   the planned representation and row16 is smaller. */
-			if (bytes < plan->row_bytes[k] && bytes <= UINT32_MAX) {
-				plan->row_bytes[k] = bytes;
-				plan->row_format[k] = SPMV_ROWS_BASE16 |
-							plan->tile_index;
-				plan->bytes[k] = block_bytes(plan->nnz[k],
-					plan->col_bytes[k], bytes, plan->tile_index);
-			}
-		}
-	}
-	free(ptr);
-}
-
 static uint32 spaced_block(uint32 i, uint32 m, uint32 n) {
 
 	/* the i-th of m blocks spread evenly over n */
@@ -1060,7 +984,8 @@ static size_t sparse_room(msieve_obj *obj, packed_matrix_t *p,
 
 /*-------------------------------------------------------------------*/
 static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
-			block_plan_t *plan, uint32 use_rowbits) {
+			block_plan_t *plan, uint32 use_rowbits,
+			uint32 aliased_row16) {
 
 	uint32 i;
 	gpudata_t *d = (gpudata_t *)p->extra;
@@ -1081,15 +1006,21 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 	plan->rowbits = use_rowbits;
 	if (plan->rowbits && (!plan->tile_index ||
 	    !(d->spmv_row_flags & SPMV_ROWS_BITS) ||
-	    d->spmv_engine_run_packed == NULL ||
-	    (d->single_copy && d->spmv_engine_run_trans_packed == NULL))) {
+	    d->spmv_engine_run_csr == NULL ||
+	    (d->single_copy && d->spmv_engine_run_trans_csr == NULL))) {
 		if (nc2_flag(obj, "rowbits") == 1) {
 			logprintf(obj, "error: rowbits=1 requires tile_index and "
 					"an SpMV engine with row bitstream support\n");
 			exit(-1);
 		}
-		logprintf(obj, "la_defaults: skipping rowbits because the tile "
-				"index or engine bitstream support is unavailable\n");
+		if (aliased_row16)
+			logprintf(obj, "warning: row16=1 was aliased to rowbits=1, "
+					"but tile_index or engine bitstream support "
+					"is unavailable; no row compression will be used\n");
+		else
+			logprintf(obj, "warning: la_defaults: skipping rowbits because "
+					"the tile index or engine bitstream support "
+					"is unavailable; no row compression will be used\n");
 		plan->rowbits = 0;
 	}
 	/* every block's extent and size, forward and (two-copy)
@@ -1098,8 +1029,6 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 	plan_forward_blocks(p, plan);
 	if (!d->single_copy)
 		plan_trans_blocks(p, plan);
-	if (d->row16)
-		plan_compressed_rows(p, plan, MAX(1, obj->num_threads));
 
 	/* in auto mode the engine picks a kernel per gather block; log the
 	   split so runs built with different cutoffs can be told apart */
@@ -1116,9 +1045,9 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 			segscan, plan->num_blocks, SEGSCAN_MAX_ROW_MEAN,
 			plan->num_blocks - segscan);
 	}
-	if (d->col24 || d->row16 || plan->rowbits) {
+	if (d->col24 || plan->rowbits) {
 		size_t saved = 0;
-		uint32 columns = 0, row16 = 0, rowbits = 0;
+		uint32 columns = 0, rowbits = 0;
 		for (i = 0; i < plan->num_blocks; i++) {
 			uint32 nrows = i < plan->num_forward ? p->nrows : p->ncols;
 			uint32 format = plan->row_format[i] & ~SPMV_ROWS_TILE_INDEX;
@@ -1126,16 +1055,21 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 					((size_t)nrows + 1) * sizeof(uint32),
 					plan->tile_index) - plan->bytes[i];
 			columns += plan->col_bytes[i] == 3;
-			row16 += format == SPMV_ROWS_BASE16;
 			rowbits += format == SPMV_ROWS_BITS;
 		}
 		logprintf(obj, "packed CSR: %u/%u blocks with 24-bit columns, "
 			"%u/%u with compressed rows; %.1f MiB saved across all blocks\n",
-			columns, plan->num_blocks, row16 + rowbits, plan->num_blocks,
+			columns, plan->num_blocks, rowbits, plan->num_blocks,
 			(double)saved / 1048576);
-		if (plan->rowbits)
+		if (plan->rowbits) {
 			logprintf(obj, "SpMV row bitstream: %u/%u blocks\n",
 					rowbits, plan->num_blocks);
+			if (aliased_row16 && rowbits < plan->num_blocks)
+				logprintf(obj, "warning: row16=1 was aliased to rowbits=1, "
+						"which compressed %u/%u blocks (blocks above "
+						"~31 nonzeros/row stay uint32)\n",
+						rowbits, plan->num_blocks);
+		}
 	}
 
 	if (plan->tile_index) {
@@ -1544,10 +1478,32 @@ library_row_flags(gpudata_t *d)
 	spmv_engine_row_flags_func row_flags = get_lib_symbol(
 				d->spmv_engine_handle, "spmv_engine_row_flags");
 
-	if (row_flags == NULL || d->spmv_engine_run_packed == NULL ||
-	    d->spmv_engine_run_trans_packed == NULL)
+	if (row_flags == NULL || d->spmv_engine_run_csr == NULL ||
+	    d->spmv_engine_run_trans_csr == NULL)
 		return 0;
 	return row_flags();
+}
+
+static void
+load_library_packed_symbols(gpudata_t *d)
+{
+	/* Prefer the post-row16 entry points; fall back to the earlier
+	   _packed symbols when loading an older external spmvlib= DSO
+	   (safe because msieve never requests BASE16 and checks
+	   spmv_engine_row_flags for optional row formats). */
+
+	d->spmv_engine_run_csr = get_lib_symbol(d->spmv_engine_handle,
+					"spmv_engine_run_csr");
+	d->spmv_engine_run_trans_csr = get_lib_symbol(d->spmv_engine_handle,
+					"spmv_engine_run_trans_csr");
+	if (d->spmv_engine_run_csr == NULL &&
+	    d->spmv_engine_run_trans_csr == NULL) {
+		d->spmv_engine_run_csr = get_lib_symbol(d->spmv_engine_handle,
+					"spmv_engine_run_packed");
+		d->spmv_engine_run_trans_csr = get_lib_symbol(
+					d->spmv_engine_handle,
+					"spmv_engine_run_trans_packed");
+	}
 }
 
 #ifdef MSIEVE_CUDA_SINGLE_BINARY
@@ -1568,8 +1524,8 @@ load_spmv_engine(msieve_obj *obj, gpudata_t *d)
 	d->spmv_engine_free = spmv_engine_free;
 	d->spmv_engine_run = spmv_engine_run;
 	d->spmv_engine_run_trans = spmv_engine_run_trans;
-	d->spmv_engine_run_packed = spmv_engine_run_packed;
-	d->spmv_engine_run_trans_packed = spmv_engine_run_trans_packed;
+	d->spmv_engine_run_csr = spmv_engine_run_csr;
+	d->spmv_engine_run_trans_csr = spmv_engine_run_trans_csr;
 	d->spmv_engine_set_kernel = spmv_engine_set_kernel;
 	d->spmv_row_flags = spmv_engine_row_flags();
 
@@ -1606,10 +1562,7 @@ load_spmv_engine(msieve_obj *obj, gpudata_t *d)
 	   the optional entry points come from it too (NULL if it has none) */
 	d->spmv_engine_run_trans = get_lib_symbol(d->spmv_engine_handle,
 					"spmv_engine_run_trans");
-	d->spmv_engine_run_packed = get_lib_symbol(d->spmv_engine_handle,
-					"spmv_engine_run_packed");
-	d->spmv_engine_run_trans_packed = get_lib_symbol(d->spmv_engine_handle,
-					"spmv_engine_run_trans_packed");
+	load_library_packed_symbols(d);
 	d->spmv_engine_set_kernel = get_lib_symbol(d->spmv_engine_handle,
 					"spmv_engine_set_kernel");
 	if (d->spmv_engine_init == NULL ||
@@ -1676,10 +1629,7 @@ load_spmv_engine(msieve_obj *obj, gpudata_t *d)
 	d->spmv_engine_run_trans = get_lib_symbol(
 					d->spmv_engine_handle,
 					"spmv_engine_run_trans");
-	d->spmv_engine_run_packed = get_lib_symbol(d->spmv_engine_handle,
-					"spmv_engine_run_packed");
-	d->spmv_engine_run_trans_packed = get_lib_symbol(d->spmv_engine_handle,
-					"spmv_engine_run_trans_packed");
+	load_library_packed_symbols(d);
 	d->spmv_engine_set_kernel = get_lib_symbol(
 					d->spmv_engine_handle,
 					"spmv_engine_set_kernel");
@@ -1795,7 +1745,7 @@ static double raw_fit_ratio(msieve_obj *obj, packed_matrix_t *p,
 	   single-copy matrix (single_copy=1 alone, at its default
 	   block_nnz) over MB for sparse matrix blocks. Match plan_matrix
 	   for the same tile_index setting with single_copy=1 and
-	   col24=row16=host_check=0. */
+	   col24=rowbits=host_check=0. */
 
 	block_plan_t plan;
 	uint32 floor_binds, limited;
@@ -1840,10 +1790,11 @@ static void range_text(const la_rule_t *r, char *buf, size_t size) {
 
 /*-------------------------------------------------------------------*/
 static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
-			gpudata_t *d, uint32 *given_out) {
+			gpudata_t *d, uint32 *given_out,
+			uint32 *aliased_row16_out) {
 
 	/* the storage flags (LA_*) to use. Each of single_copy, col24,
-	   row16, rowbits and host_check can be set on the command line (=1 or =0);
+	   rowbits and host_check can be set on the command line (=1 or =0);
 	   the others come from la_defaults.txt, written by
 	   tools/tune_la.sh for this card: the rule for this matrix's fit
 	   ratio at this VBITS. bench_la.sh passes la_defaults=0, so
@@ -1855,17 +1806,18 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 	} opts[] = {
 		{ "single_copy", LA_SINGLE_COPY },
 		{ "col24", LA_COL24 },
-		{ "row16", LA_ROW16 },
 		{ "rowbits", LA_ROWBITS },
 		{ "host_check", LA_HOST_CHECK },
 	};
 	uint32 i, given = 0, on = 0, kind;
+	int warned_row16 = 0;
 	char path[1024];
 	char text[256];
 	char gpu_name[256];
 	la_defaults_t *t;
 	const char *why = NULL;
 
+	*aliased_row16_out = 0;
 	for (i = 0; i < sizeof(opts) / sizeof(opts[0]); i++) {
 		int v = nc2_flag(obj, opts[i].name);
 		if (v >= 0) {
@@ -1873,6 +1825,17 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			if (v)
 				on |= opts[i].flag;
 		}
+	}
+	/* Backward-compatibility alias: row16=1 -> rowbits=1 only when
+	   rowbits was not set explicitly; row16=0 is ignored so it never
+	   disables a tuned rowbits=1 from la_defaults.txt */
+	if (!(given & LA_ROWBITS) && nc2_flag(obj, "row16") == 1) {
+		logprintf(obj, "note: row16 is deprecated and has been "
+				"removed; aliasing row16=1 to rowbits=1\n");
+		warned_row16 = 1;
+		given |= LA_ROWBITS;
+		on |= LA_ROWBITS;
+		*aliased_row16_out = 1;
 	}
 	*given_out = given;
 	if (given == LA_ALL_FLAGS || (kind = la_defaults_path(obj, path,
@@ -1915,6 +1878,13 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			char range[64];
 
 			tuned = t->rules[k].flags;
+			if (t->rules[k].saw_row16 && !(given & LA_ROWBITS)) {
+				if (!warned_row16)
+					logprintf(obj, "note: row16 is deprecated and has "
+						"been removed; aliasing row16=1 in "
+						"la_defaults to rowbits=1\n");
+				*aliased_row16_out = 1;
+			}
 			la_flags_text(tuned, text, sizeof(text));
 			range_text(t->rules + k, range, sizeof(range));
 			logprintf(obj, "la_defaults: %s, tuned for %s (%s)\n",
@@ -1922,14 +1892,14 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			if (t->rules[k].other[0])
 				logprintf(obj, "la_defaults: not applying "
 					"\"%s\" from that rule: only single_copy, "
-					"col24, row16, rowbits and host_check are\n",
+					"col24, rowbits and host_check are\n",
 					t->rules[k].other);
 		}
 		else {
 			/* Preserve the fallback for sizes outside the measured rules. */
 			char nofit[80] = "";
 
-			tuned = LA_SINGLE_COPY | LA_COL24 | LA_ROW16 | LA_HOST_CHECK;
+			tuned = LA_SINGLE_COPY | LA_COL24 | LA_ROWBITS | LA_HOST_CHECK;
 			la_flags_text(tuned, text, sizeof(text));
 			if (t->nofit > 0)
 				snprintf(nofit, sizeof(nofit), " (nothing fit on "
@@ -1972,7 +1942,7 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	CUresult status;
 	block_plan_t plan;
 	uint32 floor_binds = 0;
-	uint32 given, on;
+	uint32 given, on, aliased_row16 = 0;
 	int l2_bytes = 0;
 	double avg_col_weight = 0;
 
@@ -2068,11 +2038,11 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	CUDA_TRY(cuMemAlloc(&d->gpu_scratch, VBITS * sizeof(v_t)))
 
 	/* the storage options: single_copy (only A on the card, not A^T),
-	   col24, row16, rowbits and host_check, as given on the command line (=1 or
+	   col24, rowbits and host_check, as given on the command line (=1 or
 	   =0), the rest from the settings tuned for this card and matrix
 	   (la_defaults.txt), else off */
 
-	on = choose_storage(obj, p, d, &given);
+	on = choose_storage(obj, p, d, &given, &aliased_row16);
 
 	if ((on & LA_SINGLE_COPY) && d->spmv_engine_run_trans == NULL) {
 		if (given & LA_SINGLE_COPY) {
@@ -2084,26 +2054,26 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 				"a single copy; using two\n");
 		on &= ~LA_SINGLE_COPY;
 	}
-	if (on & (LA_COL24 | LA_ROW16)) {
+	if (on & LA_COL24) {
 
 		/* an older SpMV library may lack packed CSR, or only its
 		   single-copy transpose: drop what la_defaults chose, and
 		   stop only when the flags given cannot work together */
 
-		uint32 packed_given = given & on & (LA_COL24 | LA_ROW16);
-		uint32 single_ok = d->spmv_engine_run_trans_packed != NULL;
+		uint32 packed_given = given & on & LA_COL24;
+		uint32 single_ok = d->spmv_engine_run_trans_csr != NULL;
 
-		if (d->spmv_engine_run_packed == NULL ||
+		if (d->spmv_engine_run_csr == NULL ||
 		    ((on & LA_SINGLE_COPY) && !single_ok &&
 		     (given & LA_SINGLE_COPY) && packed_given)) {
 			if (packed_given) {
 				printf("error: SpMV engine does not support packed CSR; rebuild it "
-					"or omit col24=1 and row16=1\n");
+					"or omit col24=1\n");
 				exit(-1);
 			}
 			logprintf(obj, "la_defaults: the SpMV engine cannot pack "
-					"CSR; not using col24 or row16\n");
-			on &= ~(LA_COL24 | LA_ROW16);
+					"CSR; not using col24\n");
+			on &= ~LA_COL24;
 		}
 		else if ((on & LA_SINGLE_COPY) && !single_ok) {
 			if (packed_given) {
@@ -2113,8 +2083,8 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 			}
 			else {
 				logprintf(obj, "la_defaults: the SpMV engine cannot "
-					"pack a single copy; not using col24 or row16\n");
-				on &= ~(LA_COL24 | LA_ROW16);
+					"pack a single copy; not using col24\n");
+				on &= ~LA_COL24;
 			}
 		}
 	}
@@ -2126,7 +2096,6 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 		logprintf(obj, "storing a single copy of the matrix "
 				"(no transpose) on the GPU\n");
 	d->col24 = (on & LA_COL24) != 0;
-	d->row16 = (on & LA_ROW16) != 0;
 
 	/* Set preferred nonzeros per matrix block. The default sizes the
 	   active input-vector window of each column-slice SpMV block to
@@ -2246,7 +2215,7 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 
 	/* set up the matrix on the card, streaming what doesn't fit */
 
-	plan_matrix(obj, p, &plan, (on & LA_ROWBITS) != 0);
+	plan_matrix(obj, p, &plan, (on & LA_ROWBITS) != 0, aliased_row16);
 	gpu_matrix_init(p, &plan);
 	setup_schedule(obj, p, &plan);
 	plan_free(&plan);
@@ -2316,8 +2285,8 @@ static void run_spmv_block(gpudata_t *d, block_row_t *blk,
 
 	LANCZOS_NVTX_PUSH(label, LANCZOS_NVTX_COLOR_SPMV_RUN);
 	if (blk->col_bytes != 4 || blk->row_format != SPMV_ROWS_U32) {
-		spmv_engine_run_packed_func run = scatter ?
-			d->spmv_engine_run_trans_packed : d->spmv_engine_run_packed;
+		spmv_engine_run_csr_func run = scatter ?
+			d->spmv_engine_run_trans_csr : d->spmv_engine_run_csr;
 		run(d->spmv_engine, &spmv_data, blk->col_bytes, blk->row_format);
 	}
 	else {

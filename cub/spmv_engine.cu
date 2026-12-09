@@ -66,23 +66,17 @@ __device__ __forceinline__ v_t warp_xor_reduce(v_t v) {
     return v;
 }
 
-template<int ROW_FORMAT>
-__device__ __forceinline__ uint32_t csr_row(const uint32_t *p, uint32_t r) {
-    return ROW_FORMAT == SPMV_ROWS_BASE16 ? spmv_row16_at(p, r) : p[r];
-}
-
 template<int COL_BYTES>
 __device__ __forceinline__ uint32_t csr_col(const uint32_t *p, uint32_t j) {
     return COL_BYTES == 3 ? spmv_col24_at(p, j) : p[j];
 }
 
 // upper_bound: find smallest r such that rowptr[r] > idx. Returns r in [1..num_rows]
-template<int ROW_FORMAT>
 __device__ __forceinline__ int csr_upper_bound(const uint32_t* rowptr, int num_rows, uint32_t idx) {
     int lo = 0, hi = num_rows;
     while (lo < hi) {
         int mid = (lo + hi) >> 1;
-        uint32_t v = csr_row<ROW_FORMAT>(rowptr, mid);
+        uint32_t v = rowptr[mid];
         if (v <= idx) lo = mid + 1; else hi = mid;
     }
     return lo;
@@ -94,22 +88,24 @@ __device__ __forceinline__ int csr_start_row(const uint32_t *rowptr,
                                             int num_rows, uint32_t seg_begin) {
     static_assert(!INDEXED || TWarpItems % SPMV_TILE_NNZ == 0,
                   "warp segments must start at a tile boundary");
+    static_assert(ROW_FORMAT == SPMV_ROWS_U32 || INDEXED,
+                  "non-uint32 row formats require a tile index");
     return INDEXED ? tile_rows[seg_begin / SPMV_TILE_NNZ] :
-           csr_upper_bound<ROW_FORMAT>(rowptr, num_rows, seg_begin) - 1;
+           csr_upper_bound(rowptr, num_rows, seg_begin) - 1;
 }
 
 template<int FORMAT>
 struct spmv_tile_row_cursor {
-    spmv_row_cursor<FORMAT> rows;
+    const uint32_t *rows;
     uint32_t row, end;
 
     __device__ __forceinline__ spmv_tile_row_cursor(const uint32_t *p,
                                                    uint32_t first, uint32_t)
-        : rows(p), row(first), end(rows.at(first + 1)) {}
+        : rows(p), row(first), end(p[first + 1]) {}
 
     __device__ __forceinline__ uint32_t at(uint32_t j) {
         while (end <= j)
-            end = rows.at(++row + 1);
+            end = rows[++row + 1];
         return row;
     }
 
@@ -325,17 +321,7 @@ static void spmv_autotune(SpmvEngine* eng, const uint32_t* d_rowptr,
                          int num_rows, uint32_t total_nnz, uint32_t row_format) {
     if (eng->tuned || num_rows <= 0) return;
     std::vector<uint32_t> h_rowptr(num_rows + 1);
-    if (row_format == SPMV_ROWS_BASE16) {
-        // the last group's header word locates the end of the array
-        uint32_t last;
-        cudaMemcpy(&last, d_rowptr + 2 * spmv_row_groups(num_rows) - 1,
-                   sizeof(uint32_t), cudaMemcpyDeviceToHost);
-        size_t bytes = spmv_row16_bytes_from_last(num_rows, last);
-        std::vector<uint32_t> packed((bytes + 3) / 4);
-        cudaMemcpy(packed.data(), d_rowptr, bytes, cudaMemcpyDeviceToHost);
-        for (int r = 0; r <= num_rows; r++)
-            h_rowptr[r] = spmv_row16_at(packed.data(), r);
-    } else if (row_format == SPMV_ROWS_BITS) {
+    if (row_format == SPMV_ROWS_BITS) {
         const size_t bytes = spmv_rowbits_bytes(total_nnz, num_rows);
         std::vector<uint32_t> packed(bytes / sizeof(uint32_t));
         cudaError_t err = cudaMemcpy(packed.data(), d_rowptr, bytes, cudaMemcpyDeviceToHost);
@@ -461,20 +447,16 @@ static void spmv_launch_format(int kernel, int blocks, int tpb, const uint32_t* 
 }
 
 template<int TWarpItems, bool INDEXED>
-static void spmv_dispatch_format(int kernel, int blocks, int tpb, const uint32_t* rowptr,
+static void spmv_dispatch_u32_rows(int kernel, int blocks, int tpb, const uint32_t* rowptr,
                         const uint32_t* colidx, const uint32_t* tile_rows,
                         const v_t* x, v_t* y,
-                        int num_rows, uint32_t total_nnz, uint32_t col_bytes,
-                        uint32_t row_format) {
-#define LAUNCH_FORMAT(C, R) spmv_launch_format<TWarpItems, C, R, INDEXED>(kernel, blocks, tpb, rowptr, colidx, tile_rows, x, y, num_rows, total_nnz)
-    if (col_bytes == 3) {
-        if (row_format == SPMV_ROWS_BASE16) LAUNCH_FORMAT(3, SPMV_ROWS_BASE16);
-        else LAUNCH_FORMAT(3, SPMV_ROWS_U32);
-    } else {
-        if (row_format == SPMV_ROWS_BASE16) LAUNCH_FORMAT(4, SPMV_ROWS_BASE16);
-        else LAUNCH_FORMAT(4, SPMV_ROWS_U32);
-    }
-#undef LAUNCH_FORMAT
+                        int num_rows, uint32_t total_nnz, uint32_t col_bytes) {
+    if (col_bytes == 3)
+        spmv_launch_format<TWarpItems, 3, SPMV_ROWS_U32, INDEXED>(kernel, blocks, tpb,
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
+    else
+        spmv_launch_format<TWarpItems, 4, SPMV_ROWS_U32, INDEXED>(kernel, blocks, tpb,
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
 }
 
 template<int TWarpItems>
@@ -496,11 +478,11 @@ static void spmv_launch(int kernel, int blocks, int tpb, const uint32_t* rowptr,
             spmv_launch_format<TWarpItems, 4, SPMV_ROWS_BITS, true>(kernel, blocks,
                     tpb, rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
     } else if (tile_rows)
-        spmv_dispatch_format<TWarpItems, true>(kernel, blocks, tpb, rowptr,
-                colidx, tile_rows, x, y, num_rows, total_nnz, col_bytes, row_format);
+        spmv_dispatch_u32_rows<TWarpItems, true>(kernel, blocks, tpb, rowptr,
+                colidx, tile_rows, x, y, num_rows, total_nnz, col_bytes);
     else
-        spmv_dispatch_format<TWarpItems, false>(kernel, blocks, tpb, rowptr,
-                colidx, nullptr, x, y, num_rows, total_nnz, col_bytes, row_format);
+        spmv_dispatch_u32_rows<TWarpItems, false>(kernel, blocks, tpb, rowptr,
+                colidx, nullptr, x, y, num_rows, total_nnz, col_bytes);
 }
 
 static void spmv_run_common(void* e, spmv_data_t* spmv_data, bool trans,
@@ -508,7 +490,7 @@ static void spmv_run_common(void* e, spmv_data_t* spmv_data, bool trans,
     const bool indexed = (row_format & SPMV_ROWS_TILE_INDEX) != 0;
     row_format &= ~SPMV_ROWS_TILE_INDEX;
     if ((col_bytes != 3 && col_bytes != 4) ||
-        (row_format != SPMV_ROWS_U32 && row_format != SPMV_ROWS_BASE16 &&
+        (row_format != SPMV_ROWS_U32 &&
          !(indexed && row_format == SPMV_ROWS_BITS))) {
         fprintf(stderr, "Invalid packed SpMV format\n");
         exit(-1);
@@ -595,12 +577,12 @@ SPMV_API uint32_t spmv_engine_row_flags(void) {
     return SPMV_ROWS_TILE_INDEX | SPMV_ROWS_BITS;
 }
 
-SPMV_API void spmv_engine_run_packed(void* e, spmv_data_t* data,
-                                    uint32_t col_bytes, uint32_t row_format) {
+SPMV_API void spmv_engine_run_csr(void* e, spmv_data_t* data,
+                                  uint32_t col_bytes, uint32_t row_format) {
     spmv_run_common(e, data, false, col_bytes, row_format);
 }
 
-SPMV_API void spmv_engine_run_trans_packed(void* e, spmv_data_t* data,
-                                          uint32_t col_bytes, uint32_t row_format) {
+SPMV_API void spmv_engine_run_trans_csr(void* e, spmv_data_t* data,
+                                        uint32_t col_bytes, uint32_t row_format) {
     spmv_run_common(e, data, true, col_bytes, row_format);
 }

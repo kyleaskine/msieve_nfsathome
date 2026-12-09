@@ -5,9 +5,9 @@
       Write DIR/report.txt and DIR/la_defaults.txt and print the report.
   tune_report.py followup DIR SIZE VBITS [FIRST]
       Print "NAME<TAB>ARGS" for the next follow-up run at this size and
-      VBITS, or nothing. Compare row16 and rowbits separately on the fastest
-      streamed baseline, then try host_check on the fastest of the three.
-      If nothing fits, try LEAN, then add rowbits if necessary.
+      VBITS, or nothing. Try rowbits on the fastest streamed baseline, then
+      try host_check on the faster of the two. If nothing fits, try LEAN
+      (falling back to single_copy=1 col24=1 host_check=1 if rowbits was skipped).
   tune_report.py repeats DIR SIZE PCT [FIRST]
       Print "VBITS<TAB>NAME<TAB>ARGS" for each run at SIZE to repeat: every
       setting run once that is within PCT% of the fastest, overall or at its
@@ -23,7 +23,8 @@ it count as tied, and the tie goes to the one with the smaller matrix (MB
 needed in msieve's "GPU memory:" line): on the card it leaves more memory
 free, and when streaming it streams less. With the same matrix (host_check
 frees a vector, not matrix memory) the one that streams less wins. A setting from before the args
-column that environment.txt does not define is listed but never chosen.
+column that environment.txt does not define, or one using a removed format
+(row16=1), is listed but never chosen.
 
 VBITS is compiled in, so one VBITS is recommended for every size: one
 that ran at the largest size anything ran at, then at the most sizes,
@@ -39,8 +40,8 @@ tuned sizes at which no setting fit on the card (nofit). Sizes that failed
 for other reasons, such as host RAM, are listed as failed and do not end
 a rule. msieve -nc2 reads the file from next to its executable, or from
 la_defaults=FILE (common/lanczos/gpu/la_defaults.c): it computes the fit
-ratio from its own plan and applies the rule's single_copy, col24, row16,
-rowbits and host_check to the settings omitted on the command line.
+ratio from its own plan and applies the rule's single_copy, col24, rowbits
+and host_check to the settings omitted on the command line.
 """
 
 import math
@@ -58,11 +59,15 @@ BUILTIN_SETTINGS = {   # tune_la.sh's defaults, for tunes without args
     "two-col24": "col24=1",
 }
 RAW_SINGLE = frozenset(["single_copy=1"])
-LEAN = "single_copy=1 col24=1 row16=1 host_check=1"
+LEAN = "single_copy=1 col24=1 rowbits=1 host_check=1"
+LEAN_NO_ROWBITS = "single_copy=1 col24=1 host_check=1"
 # the storage flags msieve also takes as =0: the same as leaving them out
-# here (the tune passes la_defaults=0 through bench_la.sh)
-FLAG_NAMES = ("single_copy", "col24", "row16", "rowbits", "host_check")
-OFF_FLAGS = frozenset(n + "=0" for n in FLAG_NAMES)
+# here (the tune passes la_defaults=0 through bench_la.sh); row16=0 kept for
+# backward-compat parsing of older results.tsv files
+FLAG_NAMES = ("single_copy", "col24", "rowbits", "host_check")
+OFF_FLAGS = frozenset(n + "=0" for n in FLAG_NAMES) | {"row16=0"}
+# removed formats: historical runs are listed in report.txt, never chosen
+REMOVED_FLAGS = frozenset(["row16=1"])
 GPU_MEMORY = re.compile(r"GPU memory: \d+ MB free, \d+ MB for vectors, "
                         r"(\d+) MB for sparse matrix blocks \((\d+) MB needed\)")
 INF = float("inf")
@@ -210,6 +215,10 @@ class Config:
         return self.runs[0].args_str
 
     @property
+    def removed(self):
+        return self.args is not None and not self.args.isdisjoint(REMOVED_FLAGS)
+
+    @property
     def ok_runs(self):
         return [r for r in self.runs if r.rate is not None]
 
@@ -288,8 +297,9 @@ class Tune:
         return [c for v in self.vbits for c in self.configs.get((size, v), [])]
 
     def ok(self, size, vbits=None):
-        """settings with a rate and known args: the ones that can be chosen"""
-        return [c for c in self.at(size, vbits) if c.mean is not None and c.args is not None]
+        """settings with a rate and supported known args: the ones that can be chosen"""
+        return [c for c in self.at(size, vbits)
+                if c.mean is not None and c.args is not None and not c.removed]
 
     def fit_ratio(self, size, vbits):
         for c in self.at(size, vbits):
@@ -330,27 +340,30 @@ class Tune:
             return any(c.args == args for c in configs)
 
         # nothing fit on the card: host_check frees a vector, which can
-        # leave enough room to stream
-        statuses = {c.status for c in configs if c.args is not None}
+        # leave enough room to stream. If rowbits could not be used (e.g.
+        # SKIP on a prebuilt -B binary or >31 nonzeros/row), try without it.
+        statuses = {c.status for c in configs if c.args is not None and not c.removed}
         if not ok and "NOFIT" in statuses:
-            for name, args in (("single-col24-row16-hc", LEAN),
-                               ("single-col24-row16-hc-rowbits", LEAN + " rowbits=1")):
-                flags = frozenset(args.split())
-                if not tried(flags):
-                    return self.unique_name(name, flags), args
+            lean_flags = frozenset(LEAN.split())
+            if not tried(lean_flags):
+                return self.unique_name("single-col24-rowbits-hc", lean_flags), LEAN
+            lean_statuses = {c.status for c in configs if c.args == lean_flags}
+            if lean_statuses == {"SKIP"}:
+                fallback_flags = frozenset(LEAN_NO_ROWBITS.split())
+                if not tried(fallback_flags):
+                    return (self.unique_name("single-col24-hc", fallback_flags),
+                            LEAN_NO_ROWBITS)
         bases = [c for c in ok if (c.streamed or 0) > 0 and
-                 c.args.isdisjoint({"row16=1", "rowbits=1", "host_check=1"})]
+                 c.args.isdisjoint({"rowbits=1", "host_check=1"})]
         if not bases:
             return None
         base = max(bases, key=lambda c: c.mean)
         layouts = {base.args}
-        for flag in ("row16", "rowbits"):
-            if flag == "rowbits" and "tile_index=0" in base.args:
-                continue
-            args = base.args | {flag + "=1"}
+        if "tile_index=0" not in base.args:
+            args = base.args | {"rowbits=1"}
             if not tried(args):
-                return (self.unique_name(base.setting + "-" + flag, args),
-                        with_flag(base.args_str, flag))
+                return (self.unique_name(base.setting + "-rowbits", args),
+                        with_flag(base.args_str, "rowbits"))
             layouts.add(args)
         top = max((c for c in ok if c.args in layouts), key=lambda c: c.mean)
         check = top.args | {"host_check=1"}
@@ -404,7 +417,8 @@ class Tune:
         points, unkeyed, failed = [], [], []
         for s in self.sizes:
             p = self.fit_ratio(s, vbits)
-            tried = [c for c in self.at(s, vbits) if c.status != "SKIP" and c.args is not None]
+            tried = [c for c in self.at(s, vbits)
+                     if c.status != "SKIP" and c.args is not None and not c.removed]
             if s in wins:
                 if p is None:
                     unkeyed.append((s, self.no_ratio_reason(s, vbits)))
@@ -488,6 +502,7 @@ def write_report(tune):
     width = max([len(c.label) for s in tune.sizes for c in tune.at(s)] + [14])
 
     unknown = False
+    removed = False
     for s in tune.sizes:
         ncols, weight = tune.size_info[s]
         ratios = ["%s at VBITS %s" % (ratio_text(p), v) for v in tune.vbits
@@ -501,6 +516,9 @@ def write_report(tune):
             if c.args is None:
                 marks.append("args unknown, not chosen")
                 unknown = True
+            elif c.removed:
+                marks.append("row16 removed, not chosen")
+                removed = True
             elif c.mean is not None and c.mean == fastest.get(s):
                 marks.append("fastest")
             if wins.get(c.vbits, {}).get(s) is c:
@@ -516,6 +534,9 @@ def write_report(tune):
     if unknown:
         out.append("(args unknown: rows from before results.tsv had an args column, for a "
                    "setting environment.txt does not define)")
+    if removed:
+        out.append("(row16 removed: historical row16=1 runs are listed for reference, "
+                   "not chosen for la_defaults.txt)")
 
     out.append("")
     if choice is None:
@@ -590,7 +611,7 @@ def write_defaults(tune, choice, wins):
         "# tools/tune_la.sh installs it next to ./msieve in its source tree (build",
         "# that with recommended_vbits); elsewhere, copy it next to the msieve",
         "# executable or pass -nc2 la_defaults=FILE. msieve then computes the fit ratio and",
-        "# applies the matching rule's single_copy, col24, row16, rowbits and host_check",
+        "# applies the matching rule's single_copy, col24, rowbits and host_check",
         "# to those not given on the command line (=1 or =0); la_defaults=0",
         "# turns this off. Only rules for msieve's VBITS on the same GPU apply.",
         "#",
