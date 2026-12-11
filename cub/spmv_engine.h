@@ -37,6 +37,12 @@ typedef void (*spmv_engine_run_func)(void * e,
 typedef void (*spmv_engine_run_csr_func)(void *e, spmv_data_t *data,
 				uint32_t col_bytes, uint32_t row_format);
 
+/* Packed CSR entry points with per-block 1..32-bit fixed-width column
+   indices (col_bits in 1..31 uses spmv_colbits_words() including its +1
+   trailing zero word; col_bits == 32 uses raw uint32 column indices). */
+typedef void (*spmv_engine_run_bits_func)(void *e, spmv_data_t *data,
+				uint32_t col_bits, uint32_t row_format);
+
 /* Optional row capabilities (SPMV_ROWS_TILE_INDEX, SPMV_ROWS_BITS).
    Engines that do not export this function get no optional capabilities. */
 typedef uint32_t (*spmv_engine_row_flags_func)(void);

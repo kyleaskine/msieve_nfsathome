@@ -66,9 +66,21 @@ __device__ __forceinline__ v_t warp_xor_reduce(v_t v) {
     return v;
 }
 
-template<int COL_BYTES>
-__device__ __forceinline__ uint32_t csr_col(const uint32_t *p, uint32_t j) {
-    return COL_BYTES == 3 ? spmv_col24_at(p, j) : p[j];
+enum {
+    COL_FMT_U32  = 0,
+    COL_FMT_24   = 1,
+    COL_FMT_BITS = 2
+};
+
+template<int COL_FMT>
+__device__ __forceinline__ uint32_t csr_col(const uint32_t * __restrict__ p,
+                                            uint32_t j, uint32_t col_bits,
+                                            uint32_t col_mask) {
+    if (COL_FMT == COL_FMT_BITS)
+        return spmv_colbits_at_packed(p, j, col_bits, col_mask);
+    if (COL_FMT == COL_FMT_24)
+        return spmv_col24_at(p, j);
+    return p[j];
 }
 
 // upper_bound: find smallest r such that rowptr[r] > idx. Returns r in [1..num_rows]
@@ -127,14 +139,16 @@ struct spmv_tile_row_cursor<SPMV_ROWS_BITS> : spmv_rowbits_cursor {
 // Each thread processes a contiguous slice [tbegin, tend) of the flattened CSR
 // (i.e., the concatenation of all rows), emitting partial XORs per row using
 // atomics when crossing row boundaries.
-template<int TWarpItems, int COL_BYTES, int ROW_FORMAT, bool INDEXED>
+template<int TWarpItems, int COL_FMT, int ROW_FORMAT, bool INDEXED>
 __global__ void csr_spmv_xor_warpmerge_kernel(const uint32_t* __restrict__ rowptr,
                                           const uint32_t* __restrict__ colidx,
                                           const uint32_t* __restrict__ tile_rows,
                                           const v_t* __restrict__ x,
                                           v_t* __restrict__ y,
                                           int num_rows,
-                                          uint32_t total_nnz) {
+                                          uint32_t total_nnz,
+                                          uint32_t col_bits,
+                                          uint32_t col_mask) {
     const int lane = threadIdx.x & (WARP_SIZE - 1);
     const int warp_in_block = threadIdx.x / WARP_SIZE;
     const int warps_per_cta = blockDim.x / WARP_SIZE;
@@ -154,7 +168,7 @@ __global__ void csr_spmv_xor_warpmerge_kernel(const uint32_t* __restrict__ rowpt
         const uint32_t segment_end = rows.segment_end(seg_end);
         v_t acc = vt_zero();
         for (uint32_t j = cur + lane; j < segment_end; j += WARP_SIZE) {
-            int col = (int)csr_col<COL_BYTES>(colidx, j);
+            uint32_t col = csr_col<COL_FMT>(colidx, j, col_bits, col_mask);
             vt_xor_inplace(acc, x[col]);
         }
         v_t sum = warp_xor_reduce(acc);
@@ -178,14 +192,16 @@ __global__ void csr_spmv_xor_warpmerge_kernel(const uint32_t* __restrict__ rowpt
 #define SEGSCAN_UNROLL 4
 #endif
 
-template<int TWarpItems, int COL_BYTES, int ROW_FORMAT, bool INDEXED>
+template<int TWarpItems, int COL_FMT, int ROW_FORMAT, bool INDEXED>
 __global__ void csr_spmv_xor_segscan_kernel(const uint32_t* __restrict__ rowptr,
                                           const uint32_t* __restrict__ colidx,
                                           const uint32_t* __restrict__ tile_rows,
                                           const v_t* __restrict__ x,
                                           v_t* __restrict__ y,
                                           int num_rows,
-                                          uint32_t total_nnz) {
+                                          uint32_t total_nnz,
+                                          uint32_t col_bits,
+                                          uint32_t col_mask) {
     const int GROUPS = WARP_SIZE / VWORDS;
 
     const int lane = threadIdx.x & (WARP_SIZE - 1);
@@ -219,7 +235,7 @@ __global__ void csr_spmv_xor_segscan_kernel(const uint32_t* __restrict__ rowptr,
             vv[u] = 0;
             if (group < GROUPS && j < seg_end) {
                 rr[u] = rows.at(j);
-                vv[u] = x[csr_col<COL_BYTES>(colidx, j)].w[word];
+                vv[u] = x[csr_col<COL_FMT>(colidx, j, col_bits, col_mask)].w[word];
             }
         }
 
@@ -275,14 +291,16 @@ __global__ void csr_spmv_xor_segscan_kernel(const uint32_t* __restrict__ rowptr,
 // nonzero, one 64-bit word per lane; a warp-wide atomic then touches whole
 // v_t entries instead of scattered words. Each group walks rowptr forward
 // from the warp's starting row to track the row of its current nonzero.
-template<int TWarpItems, int COL_BYTES, int ROW_FORMAT, bool INDEXED>
+template<int TWarpItems, int COL_FMT, int ROW_FORMAT, bool INDEXED>
 __global__ void csr_spmv_xor_scatter_kernel(const uint32_t* __restrict__ rowptr,
                                           const uint32_t* __restrict__ colidx,
                                           const uint32_t* __restrict__ tile_rows,
                                           const v_t* __restrict__ x,
                                           v_t* __restrict__ y,
                                           int num_rows,
-                                          uint32_t total_nnz) {
+                                          uint32_t total_nnz,
+                                          uint32_t col_bits,
+                                          uint32_t col_mask) {
     const int GROUPS = WARP_SIZE / VWORDS;
 
     const int lane = threadIdx.x & (WARP_SIZE - 1);
@@ -303,7 +321,7 @@ __global__ void csr_spmv_xor_scatter_kernel(const uint32_t* __restrict__ rowptr,
     for (uint32_t j = seg_begin + group; j < seg_end; j += GROUPS) {
         const uint32_t row = rows.at(j);
         unsigned long long xv = x[row].w[word];
-        atomicXor(&y[csr_col<COL_BYTES>(colidx, j)].w[word], xv);
+        atomicXor(&y[csr_col<COL_FMT>(colidx, j, col_bits, col_mask)].w[word], xv);
     }
 }
 
@@ -418,51 +436,60 @@ SPMV_API void spmv_engine_set_kernel(void* e, int kernel) {
 
 SPMV_API void spmv_engine_free(void* e) { delete reinterpret_cast<SpmvEngine*>(e); }
 
-template<int TWarpItems, int COL_BYTES, int ROW_FORMAT, bool INDEXED>
+template<int TWarpItems, int COL_FMT, int ROW_FORMAT, bool INDEXED>
 static void spmv_launch_format(int kernel, int blocks, int tpb, const uint32_t* rowptr,
                         const uint32_t* colidx, const uint32_t* tile_rows,
                         const v_t* x, v_t* y,
-                        int num_rows, uint32_t total_nnz) {
+                        int num_rows, uint32_t total_nnz,
+                        uint32_t col_bits, uint32_t col_mask) {
     static_assert(ROW_FORMAT != SPMV_ROWS_BITS || INDEXED,
                   "row bitstreams require indexed kernels");
     // the cache preference never changes, so set it once per kernel
     static bool configured[3] = { false, false, false };
     if (!configured[kernel]) {
         if (kernel == K_SCATTER)
-            cudaFuncSetCacheConfig(csr_spmv_xor_scatter_kernel<TWarpItems, COL_BYTES, ROW_FORMAT, INDEXED>, cudaFuncCachePreferL1);
+            cudaFuncSetCacheConfig(csr_spmv_xor_scatter_kernel<TWarpItems, COL_FMT, ROW_FORMAT, INDEXED>, cudaFuncCachePreferL1);
         else if (kernel == K_SEGSCAN)
-            cudaFuncSetCacheConfig(csr_spmv_xor_segscan_kernel<TWarpItems, COL_BYTES, ROW_FORMAT, INDEXED>, cudaFuncCachePreferL1);
+            cudaFuncSetCacheConfig(csr_spmv_xor_segscan_kernel<TWarpItems, COL_FMT, ROW_FORMAT, INDEXED>, cudaFuncCachePreferL1);
         else
-            cudaFuncSetCacheConfig(csr_spmv_xor_warpmerge_kernel<TWarpItems, COL_BYTES, ROW_FORMAT, INDEXED>, cudaFuncCachePreferL1);
+            cudaFuncSetCacheConfig(csr_spmv_xor_warpmerge_kernel<TWarpItems, COL_FMT, ROW_FORMAT, INDEXED>, cudaFuncCachePreferL1);
         configured[kernel] = true;
     }
 
     if (kernel == K_SCATTER) {
-        csr_spmv_xor_scatter_kernel<TWarpItems, COL_BYTES, ROW_FORMAT, INDEXED><<<blocks, tpb>>>(rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
+        csr_spmv_xor_scatter_kernel<TWarpItems, COL_FMT, ROW_FORMAT, INDEXED><<<blocks, tpb>>>(
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, col_bits, col_mask);
     } else if (kernel == K_SEGSCAN) {
-        csr_spmv_xor_segscan_kernel<TWarpItems, COL_BYTES, ROW_FORMAT, INDEXED><<<blocks, tpb>>>(rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
+        csr_spmv_xor_segscan_kernel<TWarpItems, COL_FMT, ROW_FORMAT, INDEXED><<<blocks, tpb>>>(
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, col_bits, col_mask);
     } else {
-        csr_spmv_xor_warpmerge_kernel<TWarpItems, COL_BYTES, ROW_FORMAT, INDEXED><<<blocks, tpb>>>(rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
+        csr_spmv_xor_warpmerge_kernel<TWarpItems, COL_FMT, ROW_FORMAT, INDEXED><<<blocks, tpb>>>(
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, col_bits, col_mask);
     }
 }
 
-template<int TWarpItems, bool INDEXED>
-static void spmv_dispatch_u32_rows(int kernel, int blocks, int tpb, const uint32_t* rowptr,
+template<int TWarpItems, int ROW_FORMAT, bool INDEXED>
+static void spmv_dispatch_cols(int kernel, int blocks, int tpb, const uint32_t* rowptr,
                         const uint32_t* colidx, const uint32_t* tile_rows,
                         const v_t* x, v_t* y,
-                        int num_rows, uint32_t total_nnz, uint32_t col_bytes) {
-    if (col_bytes == 3)
-        spmv_launch_format<TWarpItems, 3, SPMV_ROWS_U32, INDEXED>(kernel, blocks, tpb,
-                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
+                        int num_rows, uint32_t total_nnz, int col_fmt,
+                        uint32_t col_bits, uint32_t col_mask) {
+    if (col_fmt == COL_FMT_BITS)
+        spmv_launch_format<TWarpItems, COL_FMT_BITS, ROW_FORMAT, INDEXED>(kernel, blocks, tpb,
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, col_bits, col_mask);
+    else if (col_fmt == COL_FMT_24)
+        spmv_launch_format<TWarpItems, COL_FMT_24, ROW_FORMAT, INDEXED>(kernel, blocks, tpb,
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, 24, 0xffffffu);
     else
-        spmv_launch_format<TWarpItems, 4, SPMV_ROWS_U32, INDEXED>(kernel, blocks, tpb,
-                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
+        spmv_launch_format<TWarpItems, COL_FMT_U32, ROW_FORMAT, INDEXED>(kernel, blocks, tpb,
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, 32, UINT32_MAX);
 }
 
 template<int TWarpItems>
 static void spmv_launch(int kernel, int blocks, int tpb, const uint32_t* rowptr,
                         const uint32_t* colidx, const v_t* x, v_t* y,
-                        int num_rows, uint32_t total_nnz, uint32_t col_bytes,
+                        int num_rows, uint32_t total_nnz, int col_fmt,
+                        uint32_t col_bits, uint32_t col_mask,
                         uint32_t row_format, const uint32_t* tile_rows) {
     static_assert(TWarpItems % SPMV_TILE_NNZ == 0,
                   "warp segments must start at a tile boundary");
@@ -471,27 +498,26 @@ static void spmv_launch(int kernel, int blocks, int tpb, const uint32_t* rowptr,
             fprintf(stderr, "SpMV row bitstream requires a tile row index\n");
             exit(-1);
         }
-        if (col_bytes == 3)
-            spmv_launch_format<TWarpItems, 3, SPMV_ROWS_BITS, true>(kernel, blocks,
-                    tpb, rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
-        else
-            spmv_launch_format<TWarpItems, 4, SPMV_ROWS_BITS, true>(kernel, blocks,
-                    tpb, rowptr, colidx, tile_rows, x, y, num_rows, total_nnz);
+        spmv_dispatch_cols<TWarpItems, SPMV_ROWS_BITS, true>(kernel, blocks, tpb,
+                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz,
+                col_fmt, col_bits, col_mask);
     } else if (tile_rows)
-        spmv_dispatch_u32_rows<TWarpItems, true>(kernel, blocks, tpb, rowptr,
-                colidx, tile_rows, x, y, num_rows, total_nnz, col_bytes);
+        spmv_dispatch_cols<TWarpItems, SPMV_ROWS_U32, true>(kernel, blocks, tpb, rowptr,
+                colidx, tile_rows, x, y, num_rows, total_nnz,
+                col_fmt, col_bits, col_mask);
     else
-        spmv_dispatch_u32_rows<TWarpItems, false>(kernel, blocks, tpb, rowptr,
-                colidx, nullptr, x, y, num_rows, total_nnz, col_bytes);
+        spmv_dispatch_cols<TWarpItems, SPMV_ROWS_U32, false>(kernel, blocks, tpb, rowptr,
+                colidx, nullptr, x, y, num_rows, total_nnz,
+                col_fmt, col_bits, col_mask);
 }
 
 static void spmv_run_common(void* e, spmv_data_t* spmv_data, bool trans,
-                            uint32_t col_bytes = 4, uint32_t row_format = SPMV_ROWS_U32) {
+                            int col_fmt, uint32_t col_bits, size_t col_words,
+                            uint32_t row_format) {
     const bool indexed = (row_format & SPMV_ROWS_TILE_INDEX) != 0;
     row_format &= ~SPMV_ROWS_TILE_INDEX;
-    if ((col_bytes != 3 && col_bytes != 4) ||
-        (row_format != SPMV_ROWS_U32 &&
-         !(indexed && row_format == SPMV_ROWS_BITS))) {
+    if (row_format != SPMV_ROWS_U32 &&
+        !(indexed && row_format == SPMV_ROWS_BITS)) {
         fprintf(stderr, "Invalid packed SpMV format\n");
         exit(-1);
     }
@@ -504,8 +530,8 @@ static void spmv_run_common(void* e, spmv_data_t* spmv_data, bool trans,
     const int num_rows     = spmv_data->num_rows;
     const uint32_t total_nnz = spmv_data->num_col_entries;
     if (num_rows <= 0) return;
-    const uint32_t* tile_rows = indexed ?
-            colidx + spmv_col_words(total_nnz, col_bytes) : nullptr;
+    const uint32_t* tile_rows = indexed ? colidx + col_words : nullptr;
+    const uint32_t col_mask = spmv_col_mask(col_bits);
 
     // Tune once (reads rowptr to host, negligible vs SpMV execution), on
     // the first block with nonzeros. An empty block launches nothing; an
@@ -534,17 +560,20 @@ static void spmv_run_common(void* e, spmv_data_t* spmv_data, bool trans,
         switch (eng->warp_items) {
             case 1024:
                 SPMV_NVTX_PUSH(trans ? "spmv_run_trans[wi=1024]" : "spmv_run[wi=1024]");
-                spmv_launch<1024>(kernel, blocks, tpb, rowptr, colidx, x, y, num_rows, total_nnz, col_bytes, row_format, tile_rows);
+                spmv_launch<1024>(kernel, blocks, tpb, rowptr, colidx, x, y, num_rows, total_nnz,
+                                  col_fmt, col_bits, col_mask, row_format, tile_rows);
                 SPMV_NVTX_POP();
                 break;
             case 2048:
                 SPMV_NVTX_PUSH(trans ? "spmv_run_trans[wi=2048]" : "spmv_run[wi=2048]");
-                spmv_launch<2048>(kernel, blocks, tpb, rowptr, colidx, x, y, num_rows, total_nnz, col_bytes, row_format, tile_rows);
+                spmv_launch<2048>(kernel, blocks, tpb, rowptr, colidx, x, y, num_rows, total_nnz,
+                                  col_fmt, col_bits, col_mask, row_format, tile_rows);
                 SPMV_NVTX_POP();
                 break;
             case 512:
                 SPMV_NVTX_PUSH(trans ? "spmv_run_trans[wi=512]" : "spmv_run[wi=512]");
-                spmv_launch<512>(kernel, blocks, tpb, rowptr, colidx, x, y, num_rows, total_nnz, col_bytes, row_format, tile_rows);
+                spmv_launch<512>(kernel, blocks, tpb, rowptr, colidx, x, y, num_rows, total_nnz,
+                                  col_fmt, col_bits, col_mask, row_format, tile_rows);
                 SPMV_NVTX_POP();
                 break;
             default:
@@ -562,13 +591,15 @@ static void spmv_run_common(void* e, spmv_data_t* spmv_data, bool trans,
 }
 
 SPMV_API void spmv_engine_run(void* e, spmv_data_t* spmv_data) {
-    spmv_run_common(e, spmv_data, false);
+    spmv_run_common(e, spmv_data, false, COL_FMT_U32, 32,
+                    spmv_data->num_col_entries, SPMV_ROWS_U32);
 }
 
 // y ^= A^T * x where spmv_data describes a CSR block of A (not A^T):
 // vector_in is indexed by row, vector_out by column.
 SPMV_API void spmv_engine_run_trans(void* e, spmv_data_t* spmv_data) {
-    spmv_run_common(e, spmv_data, true);
+    spmv_run_common(e, spmv_data, true, COL_FMT_U32, 32,
+                    spmv_data->num_col_entries, SPMV_ROWS_U32);
 }
 
 // Optional format-aware entry points. Legacy engines need not export these.
@@ -577,12 +608,48 @@ SPMV_API uint32_t spmv_engine_row_flags(void) {
     return SPMV_ROWS_TILE_INDEX | SPMV_ROWS_BITS;
 }
 
+static void spmv_run_csr_entry(void* e, spmv_data_t* data, bool trans,
+                               uint32_t col_bytes, uint32_t row_format) {
+    if (col_bytes != 3 && col_bytes != 4) {
+        fprintf(stderr, "Invalid packed SpMV column byte width: %u\n", col_bytes);
+        exit(-1);
+    }
+    spmv_run_common(e, data, trans,
+                    col_bytes == 3 ? COL_FMT_24 : COL_FMT_U32,
+                    col_bytes == 3 ? 24u : 32u,
+                    spmv_col_words(data->num_col_entries, col_bytes),
+                    row_format);
+}
+
 SPMV_API void spmv_engine_run_csr(void* e, spmv_data_t* data,
                                   uint32_t col_bytes, uint32_t row_format) {
-    spmv_run_common(e, data, false, col_bytes, row_format);
+    spmv_run_csr_entry(e, data, false, col_bytes, row_format);
 }
 
 SPMV_API void spmv_engine_run_trans_csr(void* e, spmv_data_t* data,
                                         uint32_t col_bytes, uint32_t row_format) {
-    spmv_run_common(e, data, true, col_bytes, row_format);
+    spmv_run_csr_entry(e, data, true, col_bytes, row_format);
+}
+
+static void spmv_run_bits_entry(void* e, spmv_data_t* data, bool trans,
+                                uint32_t col_bits, uint32_t row_format) {
+    if (col_bits < 1u || col_bits > 32u) {
+        fprintf(stderr, "Invalid packed SpMV column bit width: %u\n", col_bits);
+        exit(-1);
+    }
+    spmv_run_common(e, data, trans,
+                    col_bits == 32u ? COL_FMT_U32 : COL_FMT_BITS,
+                    col_bits,
+                    spmv_colbits_words(data->num_col_entries, col_bits),
+                    row_format);
+}
+
+SPMV_API void spmv_engine_run_bits(void* e, spmv_data_t* data,
+                                   uint32_t col_bits, uint32_t row_format) {
+    spmv_run_bits_entry(e, data, false, col_bits, row_format);
+}
+
+SPMV_API void spmv_engine_run_trans_bits(void* e, spmv_data_t* data,
+                                         uint32_t col_bits, uint32_t row_format) {
+    spmv_run_bits_entry(e, data, true, col_bits, row_format);
 }

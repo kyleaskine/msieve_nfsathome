@@ -29,7 +29,7 @@ typedef struct {
 	uint32 num_col_entries;
 	uint32 blocksize;
 	uint32 start;                   /* first col (row for the transpose) */
-	CUdeviceptr col_entries;        /* uint32 or packed 24-bit indices */
+	CUdeviceptr col_entries;        /* uint32, col24, or bit-packed indices */
 	CUdeviceptr row_entries;        /* raw pointers or row bitstream */
 
 	/* column indices, then the tile row index if row_format has
@@ -40,7 +40,8 @@ typedef struct {
 	size_t row_offset;
 	size_t row_bytes;
 	size_t bytes;
-	uint32 col_bytes;               /* bytes per local column index */
+	uint32 col_bytes;               /* 3 for legacy col24, else 4 */
+	uint32 col_bits;                /* 1..31 for colbits, 32 for raw uint32 */
 	uint32 row_format;
 
 	/* nonzero if the block lives in host memory and is copied to
@@ -95,6 +96,8 @@ typedef struct {
 	spmv_engine_run_func spmv_engine_run_trans;
 	spmv_engine_run_csr_func spmv_engine_run_csr;
 	spmv_engine_run_csr_func spmv_engine_run_trans_csr;
+	spmv_engine_run_bits_func spmv_engine_run_bits;
+	spmv_engine_run_bits_func spmv_engine_run_trans_bits;
 	spmv_engine_set_kernel_func spmv_engine_set_kernel;
 	uint32 spmv_row_flags;		/* row_format flags it accepts */
 	int spmv_kernel;		/* SPMV_KERNEL_* requested */
@@ -107,6 +110,8 @@ typedef struct {
 	uint32 single_copy;
 	uint32 host_check;
 	uint32 col24;
+	uint32 colbits;
+	uint32 col_bits_force;          /* 1..31 debug/bench override, 0 = auto */
 
 	/* matrix blocks that don't fit on the card are streamed from
 	   pinned host memory. sched lists them in the order one Lanczos

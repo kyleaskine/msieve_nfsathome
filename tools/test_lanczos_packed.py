@@ -214,6 +214,41 @@ def main():
     assert "aliasing row16=1 to rowbits=1" in skipped, skipped
     assert "warning: row16=1 was aliased to rowbits=1, but tile_index" in skipped, skipped
     assert "no row compression will be used" in skipped, skipped
+
+    # Per-block colbits=1 across streamed/resident, single_copy={0,1},
+    # checkpoint restart interop, and col_bits=24 A/B override.
+    colbits_streamed = ("single_copy=1 colbits=1 rowbits=1 tile_index=1 "
+                        "host_check=1 stream_frac=0.6 stream_slots=3")
+    cb_full = run(binary, case("colbits-streamed"), colbits_streamed,
+                  expect_transfers=True, expect_all_rowbits=True)
+    assert re.search(r"packed CSR: [1-9]\d*/\d+ blocks with \d+(?:\.\.\d+)?-bit columns",
+                     cb_full), cb_full
+    cb_resumed = case("colbits-restart")
+    old_dim = copy_checkpoint(Path(str(original) + ".bak.chk"),
+                              Path(str(cb_resumed) + ".chk"))
+    assert 39000 <= old_dim < 50000
+    run(binary, cb_resumed, colbits_streamed, restart=True, dump_interval=60000,
+        expect_transfers=True, expect_all_rowbits=True)
+    cb_final = case("original-restart-from-colbits")
+    new_dim = copy_checkpoint(Path(str(cb_resumed) + ".chk"),
+                              Path(str(cb_final) + ".chk"))
+    assert old_dim < new_dim < 70000
+    run(baseline, cb_final, baseline_options, restart=True)
+
+    cb_two = run(binary, case("colbits-two-copy"),
+                 "single_copy=0 colbits=1 rowbits=1 tile_index=1 host_check=1 "
+                 "stream_frac=0.5 stream_slots=2",
+                 expect_transfers=True, expect_all_rowbits=True)
+    assert re.search(r"packed CSR: [1-9]\d*/\d+ blocks with \d+\.\.\d+-bit columns",
+                     cb_two), cb_two
+    run(binary, case("colbits-resident"),
+        "single_copy=1 colbits=1 rowbits=1 tile_index=1",
+        expect_transfers=False, expect_all_rowbits=True)
+    cb_forced24 = run(binary, case("colbits-force24"),
+                      "single_copy=1 colbits=1 col_bits=24 host_check=1",
+                      expect_transfers=False)
+    assert "forcing packed column indices to 24 bits" in cb_forced24, cb_forced24
+    assert "with 24-bit columns" in cb_forced24, cb_forced24
     print("PASS all packed Lanczos integration checks", flush=True)
 
 

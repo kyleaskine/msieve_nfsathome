@@ -20,6 +20,7 @@ static const struct {
 } flag_args[] = {
 	{ "single_copy", LA_SINGLE_COPY },
 	{ "col24", LA_COL24 },
+	{ "colbits", LA_COLBITS },
 	{ "rowbits", LA_ROWBITS },
 	{ "host_check", LA_HOST_CHECK },
 };

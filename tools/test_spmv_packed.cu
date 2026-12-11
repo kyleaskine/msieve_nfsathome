@@ -16,6 +16,8 @@ extern "C" void spmv_engine_free(void *);
 extern "C" void spmv_engine_set_kernel(void *, int);
 extern "C" void spmv_engine_run_csr(void *, spmv_data_t *, uint32_t, uint32_t);
 extern "C" void spmv_engine_run_trans_csr(void *, spmv_data_t *, uint32_t, uint32_t);
+extern "C" void spmv_engine_run_bits(void *, spmv_data_t *, uint32_t, uint32_t);
+extern "C" void spmv_engine_run_trans_bits(void *, spmv_data_t *, uint32_t, uint32_t);
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define GPU(x) do { cudaError_t e = (x); if (e != cudaSuccess) { fprintf(stderr, "%s: %s\n", #x, cudaGetErrorString(e)); exit(1); } } while (0)
@@ -462,6 +464,78 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape,
         }
         spmv_engine_free(engine); GPU(cudaFree(dr)); GPU(cudaFree(dc));
     }
+
+    // Verify spmv_engine_run_bits / spmv_engine_run_trans_bits on the identical
+    // matrix and input vector across minimum bit-width, non-byte-aligned widths,
+    // 24-bit, 31-bit, and 32-bit passthrough. Save and restore PRNG state so
+    // the random sequence seen by subsequent test_matrix() calls is unchanged.
+    const uint64_t saved_state = state;
+    const uint32_t min_bits = spmv_col_bits(cols);
+    std::vector<uint32_t> bit_widths = {min_bits};
+    for (uint32_t cand : {20u, 24u, 25u, 31u, 32u}) {
+        if (cand > min_bits)
+            bit_widths.push_back(cand);
+    }
+    for (uint32_t cbits : bit_widths) for (uint32_t rf : {SPMV_ROWS_U32, SPMV_ROWS_BITS}) {
+        if (rf == SPMV_ROWS_BITS && !indexed) continue;
+        size_t rb = rf == SPMV_ROWS_BITS ? spmv_rowbits_bytes(ptr.back(), rows) :
+                    ptr.size() * 4;
+        std::vector<uint32_t> row((rb + 3) / 4, 0);
+        if (rf == SPMV_ROWS_BITS) spmv_pack_rowbits(row.data(), ptr.data(), rows);
+        else memcpy(row.data(), ptr.data(), rb);
+        size_t words = spmv_colbits_words((uint32_t)idx.size(), cbits);
+        size_t tile_words = indexed ? spmv_tile_row_bytes(idx.size()) / 4 : 0;
+        std::vector<uint32_t> col(std::max((size_t)1, words + tile_words), 0xdeadbeefu);
+        if (!idx.empty())
+            CHECK(spmv_pack_colbits(col.data(), idx.data(), (uint32_t)idx.size(), cbits) == 0);
+        else
+            col[0] = 0;
+        if (indexed)
+            spmv_pack_tile_rows(col.data() + words, ptr.data(), rows);
+        const uint32_t format = rf | (indexed ? SPMV_ROWS_TILE_INDEX : 0);
+        uint32_t *dr, *dc;
+        GPU(cudaMalloc(&dr, rb)); GPU(cudaMalloc(&dc, col.size() * 4));
+        GPU(cudaMemcpy(dr, row.data(), rb, cudaMemcpyHostToDevice));
+        GPU(cudaMemcpy(dc, col.data(), col.size() * 4, cudaMemcpyHostToDevice));
+        int bits;
+        void *engine = spmv_engine_init(&bits);
+        CHECK(bits == VBITS);
+        spmv_data_t data = {};
+        data.vector_in = (CUdeviceptr)dx; data.vector_out = (CUdeviceptr)dy;
+        data.col_entries = (CUdeviceptr)dc; data.row_entries = (CUdeviceptr)dr;
+        data.num_rows = rows; data.num_col_entries = idx.size();
+        if (prime_empty) {
+            uint32_t *empty;
+            GPU(cudaMalloc(&empty, ptr.size() * 4)); GPU(cudaMemset(empty, 0, ptr.size() * 4));
+            spmv_data_t zero = data; zero.row_entries = (CUdeviceptr)empty; zero.num_col_entries = 0;
+            spmv_engine_run_bits(engine, &zero, cbits, SPMV_ROWS_U32);
+            GPU(cudaDeviceSynchronize()); GPU(cudaFree(empty));
+        }
+        auto matches_oracle_bits = [&](int mode, int transpose) {
+            spmv_engine_set_kernel(engine, mode);
+            size_t n = transpose ? cols : rows;
+            std::vector<v_t> expected(n), actual(n);
+            for (v_t &v : expected) for (int w = 0; w < VWORDS; w++) v.w[w] = random_word();
+            GPU(cudaMemcpy(dy, expected.data(), n * sizeof(v_t), cudaMemcpyHostToDevice));
+            for (uint32_t r = 0; r < rows; r++) for (uint32_t j = ptr[r]; j < ptr[r + 1]; j++)
+                for (int w = 0; w < VWORDS; w++)
+                    expected[transpose ? idx[j] : r].w[w] ^= input[transpose ? r : idx[j]].w[w];
+            if (transpose) spmv_engine_run_trans_bits(engine, &data, cbits, format);
+            else spmv_engine_run_bits(engine, &data, cbits, format);
+            GPU(cudaMemcpy(actual.data(), dy, n * sizeof(v_t), cudaMemcpyDeviceToHost));
+            return memcmp(actual.data(), expected.data(), n * sizeof(v_t)) == 0;
+        };
+        for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++)
+            CHECK(matches_oracle_bits(mode, transpose));
+        if (indexed && rf != SPMV_ROWS_BITS && !idx.empty()) {
+            std::vector<uint32_t> wrong(tile_words, rows - 1);
+            GPU(cudaMemcpy(dc + words, wrong.data(), tile_words * 4, cudaMemcpyHostToDevice));
+            for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++)
+                CHECK(!matches_oracle_bits(mode, transpose));
+        }
+        spmv_engine_free(engine); GPU(cudaFree(dr)); GPU(cudaFree(dc));
+    }
+    state = saved_state;
     GPU(cudaFree(dx)); GPU(cudaFree(dy));
 }
 
@@ -490,6 +564,14 @@ int main(int argc, char **argv) {
         test_matrix(129, 2053, 2, false, indexed);  // 2048-item tiles
         test_matrix(137, 19, 3, false, indexed);   // no nonzeros
         test_matrix(301, 1u << 24, 4, false, indexed);  // full 24-bit range
+    }
+    // Narrow and non-byte-aligned column widths for colbits (appended after the
+    // historical matrix sequence so earlier PRNG streams remain unchanged).
+    for (bool indexed : {false, true}) {
+        test_matrix(513, 1, 0, false, indexed);               // 1-bit (single column)
+        test_matrix(513, 2, 0, false, indexed);               // 1-bit (two columns)
+        test_matrix(513, 1024, 0, false, indexed);            // 10-bit (exact power of two)
+        test_matrix(257, (1u << 19) + 5, 4, false, indexed);  // 20-bit word-straddling range
     }
     test_colbits_4g(true, require_4g);
     printf("PASS packed CSR: VBITS=%d, both directions, with and without tile index "

@@ -216,10 +216,14 @@ class Decisions(unittest.TestCase):
     def test_followup_replaces_a_flag_set_to_0(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = tune_dir(tmp, [row("45M", 128, "nopack", 150,
-                                   "single_copy=1 col24=1 rowbits=0 host_check=0",
+                                   "single_copy=1 col24=1 colbits=0 rowbits=0 host_check=0",
                                    streamed=9000)])
-            self.assertEqual(tune_report.Tune(d).followup("45M", "128"),
-                             ("nopack-rowbits", "single_copy=1 col24=1 host_check=0 rowbits=1"))
+            tune = tune_report.Tune(d)
+            self.assertEqual(getattr(tune.winner("45M", "128"), "args", None),
+                             frozenset(["single_copy=1", "col24=1"]))
+            self.assertEqual(tune.followup("45M", "128"),
+                             ("nopack-rowbits",
+                              "single_copy=1 col24=1 colbits=0 host_check=0 rowbits=1"))
 
     def test_install_needs_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -424,15 +428,16 @@ class Reader(unittest.TestCase):
         path = Path(self.tmp.name) / "la_defaults.txt"
         path.write_text("format 1\ngpu G\n\nvbits 256\nrule 0.000 1.000\n"
                         "rule 1.000 2.000 single_copy=1 block_nnz=1000 col24=1\n"
-                        "rule 2.000 3.000 single_copy=1 col24=0 rowbits=1 row16=0\n"
-                        "rule 3.000 4.000 single_copy=1 row16=1 rowbits=0\n"
+                        "rule 2.000 3.000 single_copy=1 col24=0 colbits=0 rowbits=1 row16=0\n"
+                        "rule 3.000 3.500 single_copy=1 colbits=1 rowbits=1\n"
+                        "rule 3.500 4.000 single_copy=1 row16=1 rowbits=0\n"
                         # compatibility alias: old la_defaults.txt with row16=1 -> rowbits=1
                         "rule 4.000 inf single_copy=1 row16=1\n")
         # inf: no GPU memory left for the matrix, still in the last rule
-        self.assertEqual(self.read(path, "G", 256, 0.5, 1.5, 2.5, 3.5, 4.5, "inf"), [
+        self.assertEqual(self.read(path, "G", 256, 0.5, 1.5, 2.5, 3.25, 3.75, 4.5, "inf"), [
             "(msieve defaults: two copies)", "single_copy=1 col24=1 | block_nnz=1000",
-            "single_copy=1 rowbits=1", "single_copy=1",
-            "single_copy=1 rowbits=1", "single_copy=1 rowbits=1"])
+            "single_copy=1 rowbits=1", "single_copy=1 colbits=1 rowbits=1",
+            "single_copy=1", "single_copy=1 rowbits=1", "single_copy=1 rowbits=1"])
         # CUDA's name is cut to 31 characters
         long = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
         path.write_text("format 1\ngpu %s\n\nvbits 128\nrule 0.000 inf single_copy=1\n" % long)

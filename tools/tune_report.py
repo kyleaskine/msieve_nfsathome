@@ -40,8 +40,8 @@ tuned sizes at which no setting fit on the card (nofit). Sizes that failed
 for other reasons, such as host RAM, are listed as failed and do not end
 a rule. msieve -nc2 reads the file from next to its executable, or from
 la_defaults=FILE (common/lanczos/gpu/la_defaults.c): it computes the fit
-ratio from its own plan and applies the rule's single_copy, col24, rowbits
-and host_check to the settings omitted on the command line.
+ratio from its own plan and applies the rule's single_copy, col24, colbits,
+rowbits and host_check to the settings omitted on the command line.
 """
 
 import math
@@ -64,7 +64,7 @@ LEAN_NO_ROWBITS = "single_copy=1 col24=1 host_check=1"
 # the storage flags msieve also takes as =0: the same as leaving them out
 # here (the tune passes la_defaults=0 through bench_la.sh); row16=0 kept for
 # backward-compat parsing of older results.tsv files
-FLAG_NAMES = ("single_copy", "col24", "rowbits", "host_check")
+FLAG_NAMES = ("single_copy", "col24", "colbits", "rowbits", "host_check")
 OFF_FLAGS = frozenset(n + "=0" for n in FLAG_NAMES) | {"row16=0"}
 # removed formats: historical runs are listed in report.txt, never chosen
 REMOVED_FLAGS = frozenset(["row16=1"])
@@ -611,7 +611,7 @@ def write_defaults(tune, choice, wins):
         "# tools/tune_la.sh installs it next to ./msieve in its source tree (build",
         "# that with recommended_vbits); elsewhere, copy it next to the msieve",
         "# executable or pass -nc2 la_defaults=FILE. msieve then computes the fit ratio and",
-        "# applies the matching rule's single_copy, col24, rowbits and host_check",
+        "# applies the matching rule's single_copy, col24, colbits, rowbits and host_check",
         "# to those not given on the command line (=1 or =0); la_defaults=0",
         "# turns this off. Only rules for msieve's VBITS on the same GPU apply.",
         "#",
