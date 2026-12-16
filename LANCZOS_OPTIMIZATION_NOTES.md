@@ -3027,3 +3027,120 @@ gain. It averaged 2.2% more than the faster control. The two control
 windows differed by 3.0%. Tile rows added 16.82 MiB across the matrix and
 9.00 MiB per iteration to the uploads (+0.20%). All runs issued 12
 uploads per iteration and used two staging buffers.
+
+## 2026-12-10: Tighter large-prime bounds on an oversieved C207, and colbits on its matrices
+
+The 207-digit job in `~/msieve_nfsathome` (degree 6 with small algebraic
+coefficients, a 48-digit linear polynomial) was sieved with 33-bit large
+primes on both sides and looks oversieved: 946.9M relations, 708.7M unique.
+To see what tighter bounds would have cost, the relations whose rational
+primes are all below 2^32 (32/33) and those with both sides below 2^32
+(32/32) were filtered and built like the full set, and Lanczos was timed on
+all three matrices.
+
+The subsets come from a 33-bit sieve, with mfb set for 33-bit large primes,
+so they are not what a 32/33 or 32/32 sieve would have produced, in
+relations per special-q or in sieving time. The 32/32 subset is probably
+weaker than a job sieved at 32/32.
+
+### Relations at each bound
+
+`lpbcount` (one pass, 3 minutes with 8 threads) takes the largest prime on
+each side of every relation and counts unique relations with a 64-bit hash
+of (a,b), as `~/code/remdups4/qrange_dupstat_sort.c` does. Its full-set
+totals match msieve's duplicate removal: the same 238,171,783 duplicates,
+and 708,739,406 unique against msieve's 709,551,699 less its 812,294 free
+relations (the extra relation has a composite factor msieve skips).
+
+| lpbr/lpba | Relations | Unique | Duplicates | Unique, % of 33/33 |
+|---|---:|---:|---:|---:|
+| 33/33 (as sieved) | 946,911,189 | 708,739,406 | 25.2% | 100% |
+| 32/33 | 698,599,177 | 511,183,422 | 26.8% | 72.1% |
+| 33/32 | 630,339,617 | 470,667,793 | 25.3% | 66.4% |
+| 32/32 | 465,091,033 | 339,445,466 | 27.0% | 47.9% |
+| 31/32 | 325,090,644 | 229,636,374 | 29.4% | 32.4% |
+| 32/31 | 294,701,358 | 214,422,914 | 27.2% | 30.3% |
+| 31/31 | 206,006,886 | 145,027,800 | 29.6% | 20.5% |
+
+Lowering the algebraic bound to 32 bits drops more relations (238M unique)
+than lowering the rational one (198M).
+
+### Filtering the subsets
+
+`lpbsplit` wrote the first copy of each relation within 32/33 and within
+32/32, in file order. It left out the free relations msieve had appended to
+`msieve.dat`, so each run added its own (812,294 each). Both ran
+`-nc1 -nc2 "target_density=140 only_matbuild=1" -t 12` with the same
+filtering code as the 33/33 run (nothing in `gnfs/` or `common/filter/`
+changed after `3f0c7bf`). The two subsets ran at the same time from a SATA
+SSD and the 33/33 run alone from the M.2 drive, so their times are not
+comparable.
+
+| | 33/33 | 32/33 | 32/32 |
+|---|---:|---:|---:|
+| Unique relations (with free relations) | 709.6M | 512.0M | 340.3M |
+| Excess after singleton removal | 86.3M | 43.7M | 13.1M |
+| Clique removal rounds | 42 | 21 | 7 |
+| After the 2-way merge (relation sets / ideals) | 68.3M / 65.5M | 72.1M / 70.2M | 78.5M / 77.3M |
+| Full merge stopped at density | 139.94 | 127.65 | 109.89 |
+| Spare cycles at the stop | 2,549 | 1,897 | 724 |
+| Matrix columns | 29,341,442 | 31,641,942 (+7.8%) | 35,817,306 (+22.1%) |
+| Weight per column (sparse part) | 152.87 (129.71) | 141.81 (119.20) | 125.60 (103.87) |
+| Matrix file | 15.69 GB | 15.59 GB | 15.45 GB |
+| Filtering and build | 3h00m | 2h18m | 1h47m |
+
+- None reached density 140. Each full merge stopped where it was about to
+  run out of spare cycles (the 2026-12-02 rule); 33/33 stopped 0.06 short.
+- 32/32 built with only 724 spare cycles, so these relations are about the
+  fewest that still give a matrix at 32/32.
+- The total weight stayed at 4.49-4.50 billion nonzeros, so all three files
+  are about 15.6 GB: the tighter bounds traded density for dimension.
+
+### Lanczos on the three matrices
+
+RTX 5070 (12 GB), VBITS 128, all with the binary built from `7e262dc`
+(sha256 386f6770...) and `bench_la.sh -T 180` (30 s warmup, default
+threads, `la_defaults=0`), one run per row, in the order B, C, A over
+33/33, 32/33, 32/32. A sampler logged the GPU's compute processes every
+5 s, and nothing else used the card during the runs. msieve saw 11,015 MB
+free in every run, and every run passed the integrity check at shutdown.
+All settings are single copy:
+
+- A: `col24=1 host_check=1`
+- B: `col24=1 rowbits=1 host_check=1`
+- C: `colbits=1 rowbits=1 host_check=1`
+
+| Matrix | Setting | Blocks streamed | Streamed MB | MiB uploaded/iter | Copy rate | ms/iter | dims/s | Full Lanczos |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 33/33 | A | 17 of 28 | 7,977 | 14,081 | 41.9 GiB/s | 328 | 387.8 | 21h01m |
+| 33/33 | B | 14 of 28 | 5,258 | 9,018 | 33.8 GiB/s | 260 | 488.7 | 16h40m |
+| 33/33 | C | 11 of 28 | 3,586 | 5,906 | 23.7 GiB/s | 244 | **522.2** | **15h36m** |
+| 32/33 | A | 20 of 31 | 8,716 | 15,905 | 40.7 GiB/s | 382 | 333.5 | 26h21m |
+| 32/33 | B | 15 of 31 | 5,191 | 8,997 | 30.9 GiB/s | 284 | 447.3 | 19h38m |
+| 32/33 | C | 13 of 31 | 3,884 | 6,602 | 25.3 GiB/s | 255 | **499.2** | **17h36m** |
+| 32/32 | A | 24 of 35 | 9,910 | 18,368 | 41.7 GiB/s | 430 | 295.9 | 33h37m |
+| 32/32 | B | 19 of 35 | 5,496 | 10,033 | 35.7 GiB/s | 275 | **463.2** | **21h28m** |
+| 32/32 | C | 15 of 35 | 3,930 | 6,841 | 22.7 GiB/s | 294 | 433.2 | 22h58m |
+
+- Each at its best setting, 32/33 takes 13% longer than 33/33 and 32/32
+  38% longer, more than their 7.8% and 22% extra dimensions. Their bigger
+  vectors (2,686, 2,897 and 3,279 MB) leave less room for the matrix, so
+  more of it streams as well.
+- rowbits (B over A) gained 26%, 34% and 57%. A was copy-bound at
+  41-42 GiB/s. For the 33/33 matrix `la_defaults.txt` computed a fit ratio
+  of 2.22 and chose B (its hand-edited rule from 1.924 up), the best of the
+  settings it knows.
+- colbits (C over B) packed columns in 20-21 bits on 33/33 and 17-21 bits
+  on the subsets, against col24's 24, and cut uploads 27-35%. It gained
+  6.9% on 33/33 and 11.6% on 32/33 but lost 6.5% on 32/32, which is
+  unexplained. C copied at only 23-25 GiB/s, so its runs were probably
+  limited by the kernels, and the 32/32 result would then mean the colbits
+  kernels were slower than col24's on that matrix. These are single runs:
+  repeat and profile before relying on the difference. `la_defaults.txt`
+  has no colbits rules yet; giving `colbits=1` overrides a rule's col24.
+
+Tools, logs and results are in `/mnt/sieve-data/lpb_test`:
+`tools/lpbcount.c`, `tools/lpbsplit.c`, `tools/run_bench.sh`, the binary as
+`tools/msieve-7e262dc`, the filtering logs in `32_33/` and `32_32/`, and
+`*/bench/results.tsv`. The subsets and their matrices were deleted;
+`lpbsplit` rewrites both subsets in about 25 minutes.

@@ -249,6 +249,37 @@ def main():
                       expect_transfers=False)
     assert "forcing packed column indices to 24 bits" in cb_forced24, cb_forced24
     assert "with 24-bit columns" in cb_forced24, cb_forced24
+    assert "forward blocks snapped" not in cb_forced24, cb_forced24
+
+    # Power-of-two block widths (colbits_snap): ~33.7k-column greedy
+    # blocks snap to 2^15. Default skips snapping when resident, snaps
+    # automatically when streaming, explicit colbits_snap=0.15 snaps even
+    # when resident, and colbits_snap=0 turns it off while streaming.
+    snap_nnz = 1330000
+    snap_res_default = run(
+        binary, case("colbits-snap-resident-default"),
+        "single_copy=1 colbits=1 rowbits=1 tile_index=1 host_check=1",
+        block_nnz=snap_nnz, expect_transfers=False, expect_all_rowbits=True)
+    assert "skipping power-of-two block snapping" in snap_res_default, snap_res_default
+    snap_explicit = run(
+        binary, case("colbits-snap-explicit"),
+        "single_copy=1 colbits=1 rowbits=1 tile_index=1 host_check=1 colbits_snap=0.15",
+        block_nnz=snap_nnz, expect_transfers=False, expect_all_rowbits=True)
+    m = re.search(r"colbits: (\d+)/(\d+) forward blocks snapped", snap_explicit)
+    assert m and 0 < int(m[1]) <= int(m[2]), snap_explicit
+    snap_two = run(
+        binary, case("colbits-snap-two-copy"),
+        "single_copy=0 colbits=1 rowbits=1 tile_index=1 host_check=1 "
+        "stream_frac=0.5 stream_slots=2",
+        block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
+    m2 = re.search(r"colbits: (\d+)/(\d+) forward blocks snapped", snap_two)
+    assert m2 and 0 < int(m2[1]) <= int(m2[2]), snap_two
+    unsnapped = run(
+        binary, case("colbits-snap-off"),
+        "single_copy=1 colbits=1 rowbits=1 tile_index=1 "
+        "stream_frac=0.8 stream_slots=2 colbits_snap=0",
+        block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
+    assert "power-of-two block widths off (colbits_snap=0)" in unsnapped, unsnapped
     print("PASS all packed Lanczos integration checks", flush=True)
 
 

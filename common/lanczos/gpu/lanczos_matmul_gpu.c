@@ -658,6 +658,41 @@ static int nc2_flag(const msieve_obj *obj, const char *name) {
 	return -1;
 }
 
+/* default for colbits_snap=F (see snap_forward_block) */
+#define COLBITS_SNAP_DEFAULT 0.15
+
+static double nc2_colbits_snap(msieve_obj *obj, uint32 *given) {
+
+	/* colbits_snap=F, 0 <= F <= 0.5 (0 turns snapping off); the
+	   default when it is not given */
+
+	const char *s = obj->nfs_args;
+
+	*given = 0;
+	while (s != NULL && (s = strstr(s, "colbits_snap=")) != NULL) {
+		if (s == obj->nfs_args || isspace((unsigned char)s[-1]) ||
+		    s[-1] == ',') {
+			char *endp;
+			double v;
+
+			errno = 0;
+			v = strtod(s + 13, &endp);
+			if (endp == s + 13 || errno == ERANGE ||
+			    (*endp != 0 && !isspace((unsigned char)*endp) &&
+			     *endp != ',') ||
+			    !(v >= 0 && v <= 0.5)) {
+				logprintf(obj, "error: colbits_snap must be a "
+						"number from 0 to 0.5\n");
+				exit(-1);
+			}
+			*given = 1;
+			return v;
+		}
+		s += 13;
+	}
+	return COLBITS_SNAP_DEFAULT;
+}
+
 enum {
 	PLACE_RESIDENT,  /* each block goes onto the card as it is built */
 	PLACE_STREAM     /* the blocks to stream were chosen from their
@@ -693,6 +728,13 @@ typedef struct {
 	uint32 rowbits;
 	uint32 tile_index;      /* SPMV_ROWS_TILE_INDEX or 0 */
 
+	/* colbits only: snap forward blocks just past a power of two
+	   down to it when the overshoot is at most this fraction (0 =
+	   off); the counts are for the log */
+	double snap_frac;
+	uint32 snapped;
+	double snap_saved;
+
 	uint8 *streamed;        /* PLACE_STREAM only */
 	uint32 num_slots;
 	size_t slot_bytes;
@@ -708,6 +750,41 @@ static void plan_init(block_plan_t *plan, const msieve_obj *obj,
 	if ((d->spmv_row_flags & SPMV_ROWS_TILE_INDEX) &&
 	    nc2_flag(obj, "tile_index") != 0)
 		plan->tile_index = SPMV_ROWS_TILE_INDEX;
+}
+
+/*-------------------------------------------------------------------*/
+static size_t plan_block_layout(const block_plan_t *plan, uint32 size,
+			uint64 nnz, uint32 num_rows, size_t *row_bytes,
+			uint32 *row_format, uint32 *col_bytes,
+			uint32 *col_bits) {
+
+	/* the formats and packed size of a block of SIZE columns (rows
+	   for the transpose) with NNZ nonzeros over NUM_ROWS rows */
+
+	*row_bytes = ((size_t)num_rows + 1) * sizeof(uint32);
+	*row_format = SPMV_ROWS_U32 | plan->tile_index;
+	if (plan->rowbits && num_rows > 0) {
+		size_t bytes = spmv_rowbits_bytes(nnz, num_rows);
+		if (bytes < *row_bytes) {
+			*row_bytes = bytes;
+			*row_format = SPMV_ROWS_BITS | plan->tile_index;
+		}
+	}
+	if (plan->colbits) {
+		uint32 min_bits = spmv_col_bits(size);
+		*col_bytes = 4;
+		if (plan->col_bits_force)
+			*col_bits = (min_bits <= plan->col_bits_force) ?
+						plan->col_bits_force : 32u;
+		else
+			*col_bits = min_bits;
+	}
+	else {
+		*col_bytes = spmv_col_bytes(plan->col24, size);
+		*col_bits = 32u;
+	}
+	return block_bytes(nnz, *col_bytes, *col_bits, *row_bytes,
+				plan->tile_index);
 }
 
 /*-------------------------------------------------------------------*/
@@ -749,30 +826,9 @@ static void plan_add_block(block_plan_t *plan, uint32 start, uint32 size,
 	plan->start[n] = start;
 	plan->size[n] = size;
 	plan->nnz[n] = nnz;
-	plan->row_bytes[n] = ((size_t)num_rows + 1) * sizeof(uint32);
-	plan->row_format[n] = SPMV_ROWS_U32 | plan->tile_index;
-	if (plan->rowbits && num_rows > 0) {
-		size_t bytes = spmv_rowbits_bytes(nnz, num_rows);
-		if (bytes < plan->row_bytes[n]) {
-			plan->row_bytes[n] = bytes;
-			plan->row_format[n] = SPMV_ROWS_BITS | plan->tile_index;
-		}
-	}
-	if (plan->colbits) {
-		uint32 min_bits = spmv_col_bits(size);
-		plan->col_bytes[n] = 4;
-		if (plan->col_bits_force)
-			plan->col_bits[n] = (min_bits <= plan->col_bits_force) ?
-						plan->col_bits_force : 32u;
-		else
-			plan->col_bits[n] = min_bits;
-	}
-	else {
-		plan->col_bytes[n] = spmv_col_bytes(plan->col24, size);
-		plan->col_bits[n] = 32u;
-	}
-	plan->bytes[n] = block_bytes(nnz, plan->col_bytes[n], plan->col_bits[n],
-				plan->row_bytes[n], plan->tile_index);
+	plan->bytes[n] = plan_block_layout(plan, size, nnz, num_rows,
+				plan->row_bytes + n, plan->row_format + n,
+				plan->col_bytes + n, plan->col_bits + n);
 	plan->num_blocks++;
 }
 
@@ -814,22 +870,245 @@ static uint32 col_sparse_entries(la_col_t *col, uint32 nrows) {
 }
 
 /*-------------------------------------------------------------------*/
+static uint32 forward_block_end(packed_matrix_t *p, uint32 start,
+			uint64 *nnz) {
+
+	/* the column after a forward block that starts at START: whole
+	   columns until it has block_nnz nonzeros, or the matrix ends */
+
+	uint32 i;
+	uint64 num = 0;
+
+	for (i = start; i < p->ncols && num < p->block_nnz; i++)
+		num += col_sparse_entries(p->unpacked_cols + i, p->nrows);
+	*nnz = num;
+	return i;
+}
+
+static double snap_cost(const block_plan_t *plan, uint32 size,
+			uint64 nnz, uint32 num_rows) {
+
+	/* what a forward block costs in the plan's memory accounting */
+
+	size_t row_bytes;
+	uint32 row_format, col_bytes, col_bits;
+
+	if (size == 0)
+		return 0;
+	return (double)plan_block_layout(plan, size, nnz, num_rows,
+				&row_bytes, &row_format, &col_bytes,
+				&col_bits) + BLOCK_ALLOC_SLACK_AVG;
+}
+
+static uint32 snap_forward_block(packed_matrix_t *p,
+			block_plan_t *plan, uint32 start, uint32 end,
+			uint64 num, uint64 *snap_nnz) {
+
+	/* With colbits a block of w columns, half < w <= 2 * half for a
+	   power of two half, needs one bit per nonzero more than a block
+	   of half columns. When the greedy fill overshoots half by at
+	   most snap_frac of it, end the block at half columns instead:
+	   its nonzeros then cost one bit less, and the columns past half
+	   roll into the next blocks. Returns the new width, or 0 to keep
+	   w.
+
+	   Rolling columns forward eventually adds about (w - half) / w of
+	   a block, which pays a row array and allocation slack; snap only
+	   when that is less than the bit saved. Near the end of the
+	   matrix the layouts with and without the snap are compared
+	   exactly, and a snap is never allowed to leave a trailing block
+	   narrower than half / 2 columns: a stub like that still pays a
+	   full row array and a full output-vector pass */
+
+	uint32 w = end - start;
+	uint32 nrows = p->nrows;
+	uint32 bits, half, j;
+	uint64 excess = 0, nnz_half;
+	double keep, snap;
+
+	if (w < 3)
+		return 0;
+	bits = spmv_col_bits(w);
+	if (bits >= 32)
+		return 0;
+	half = 1u << (bits - 1);	/* half < w <= 2 * half */
+	if ((double)(w - half) > plan->snap_frac * half)
+		return 0;
+
+	for (j = start + half; j < end; j++)
+		excess += col_sparse_entries(p->unpacked_cols + j, nrows);
+	nnz_half = num - excess;
+	if (nnz_half == 0)
+		return 0;
+
+	if (end == p->ncols) {
+
+		/* the last block: the snap leaves a new last block of
+		   the w - half columns past half */
+
+		if (w - half < half / 2)
+			return 0;
+		keep = snap_cost(plan, w, num, nrows);
+		snap = snap_cost(plan, half, nnz_half, nrows) +
+			snap_cost(plan, w - half, excess, nrows);
+	}
+	else {
+		uint64 next_nnz, snap_next_nnz;
+		uint32 next_end = forward_block_end(p, end, &next_nnz);
+
+		if (next_end == p->ncols) {
+
+			/* the next block is the last; compare the two
+			   layouts of what is left */
+
+			uint32 snap_next_end = forward_block_end(p,
+					start + half, &snap_next_nnz);
+
+			keep = snap_cost(plan, w, num, nrows) +
+				snap_cost(plan, p->ncols - end, next_nnz, nrows);
+			snap = snap_cost(plan, half, nnz_half, nrows) +
+				snap_cost(plan, snap_next_end - start - half,
+						snap_next_nnz, nrows);
+
+			if (snap_next_end < p->ncols) {
+
+				/* the snap pushes a new block past the
+				   last one */
+
+				uint32 stub = p->ncols - snap_next_end;
+
+				if (stub < half / 2)
+					return 0;
+				snap += snap_cost(plan, stub, next_nnz + excess -
+						snap_next_nnz, nrows);
+			}
+		}
+		else {
+
+			/* an interior block: the bit saved on its
+			   nonzeros against the share of an extra block
+			   that the rolled columns add in the end. The
+			   extra block's columns and tile index move with
+			   their nonzeros; its row array and slack do not */
+
+			size_t row_bytes = ((size_t)nrows + 1) * sizeof(uint32);
+			double f = (double)(w - half) / w;
+
+			if (plan->rowbits && nrows > 0 &&
+			    spmv_rowbits_bytes(nnz_half, nrows) < row_bytes)
+				row_bytes = ((size_t)nrows + 31) / 32 *
+						sizeof(uint32);
+
+			keep = snap_cost(plan, w, nnz_half, nrows);
+			snap = snap_cost(plan, half, nnz_half, nrows) +
+				f * (row_bytes + BLOCK_ALLOC_SLACK_AVG);
+		}
+	}
+
+	if (!(snap < keep))
+		return 0;
+	*snap_nnz = nnz_half;
+	return half;
+}
+
+/*-------------------------------------------------------------------*/
 static void plan_forward_blocks(packed_matrix_t *p, block_plan_t *plan) {
 
 	/* the forward product's blocks: whole columns until a block has
-	   block_nnz nonzeros. Every block spans all the rows */
+	   block_nnz nonzeros. Every block spans all the rows. With
+	   colbits (unless col_bits=N forces a width), blocks just past a
+	   power of two may end at it instead (snap_forward_block).
 
-	uint32 i;
+	   When snapping is enabled, compare the final snapped plan against
+	   the unsnapped baseline and unwind trailing snaps if rolled columns
+	   pushed an orphan stub (< half the previous block) onto an extra
+	   block or failed to strictly reduce total fit cost. */
+
 	uint32 start = 0;
+	uint32 use_snap = (plan->snap_frac > 0 && plan->colbits &&
+			   !plan->col_bits_force);
 
-	while (start < p->ncols) {
-		uint64 num = 0;
+	if (!use_snap) {
+		while (start < p->ncols) {
+			uint64 num;
+			uint32 end = forward_block_end(p, start, &num);
 
-		for (i = start; i < p->ncols && num < p->block_nnz; i++)
-			num += col_sparse_entries(p->unpacked_cols + i,
-						p->nrows);
-		plan_add_block(plan, start, i - start, num, p->nrows);
-		start = i;
+			plan_add_block(plan, start, end - start, num, p->nrows);
+			start = end;
+		}
+		plan->num_forward = plan->num_blocks;
+		return;
+	}
+
+	{
+		uint32 base_blocks = 0;
+		size_t base_bytes = 0, base_cost = 0, cur_bytes = 0;
+		uint32 *snapped_idx = NULL;
+		uint32 snapped_alloc = 0, i;
+
+		for (start = 0; start < p->ncols; ) {
+			uint64 num;
+			uint32 end = forward_block_end(p, start, &num);
+			size_t rb;
+			uint32 rf, cb, cbits;
+			size_t bytes = plan_block_layout(plan, end - start,
+					num, p->nrows, &rb, &rf, &cb, &cbits);
+
+			base_bytes += bytes;
+			base_cost += bytes + BLOCK_ALLOC_SLACK_AVG;
+			base_blocks++;
+			start = end;
+		}
+
+		for (start = 0; start < p->ncols; ) {
+			uint64 num, snap_nnz;
+			uint32 end = forward_block_end(p, start, &num);
+			uint32 w = snap_forward_block(p, plan, start, end,
+						num, &snap_nnz);
+			if (w > 0) {
+				if (plan->snapped == snapped_alloc) {
+					snapped_alloc = MAX(32u,
+							2 * snapped_alloc);
+					snapped_idx = (uint32 *)xrealloc(
+						snapped_idx,
+						snapped_alloc * sizeof(uint32));
+				}
+				snapped_idx[plan->snapped++] = plan->num_blocks;
+				end = start + w;
+				num = snap_nnz;
+			}
+			plan_add_block(plan, start, end - start, num, p->nrows);
+			start = end;
+		}
+
+		while (plan->snapped > 0) {
+			uint32 last = plan->num_blocks - 1;
+			size_t cur_cost = plan_fit_cost(plan);
+			int orphan_stub = (plan->num_blocks > base_blocks &&
+					   last > 0 &&
+					   plan->size[last] <
+					   plan->size[last - 1] / 2);
+
+			if (!orphan_stub && cur_cost < base_cost)
+				break;
+
+			start = plan->start[snapped_idx[--plan->snapped]];
+			plan->num_blocks = snapped_idx[plan->snapped];
+			while (start < p->ncols) {
+				uint64 num;
+				uint32 end = forward_block_end(p, start, &num);
+
+				plan_add_block(plan, start, end - start,
+						num, p->nrows);
+				start = end;
+			}
+		}
+
+		for (i = 0; i < plan->num_blocks; i++)
+			cur_bytes += plan->bytes[i];
+		plan->snap_saved = (base_bytes > cur_bytes) ?
+				(double)(base_bytes - cur_bytes) : 0.0;
+		free(snapped_idx);
 	}
 	plan->num_forward = plan->num_blocks;
 }
@@ -1054,7 +1333,9 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 	size_t fit_cost;
 	size_t margin = gpu_under_wddm(d) ? STREAM_MARGIN_WDDM :
 						STREAM_MARGIN;
-	uint32 limited;
+	uint32 limited = 0;
+	uint32 snap_given = 0, snap_skipped_resident = 0;
+	double snap_frac = 0;
 	const char *tmp;
 
 	plan_init(plan, obj, d);
@@ -1088,12 +1369,92 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 					"is unavailable; no row compression will be used\n");
 		plan->rowbits = 0;
 	}
+
+	/* power-of-two block widths for colbits; not with col_bits=N,
+	   which fixes the width for A/B runs. By default (when colbits_snap
+	   is not given explicitly), plan without snapping first and only
+	   snap when the unsnapped matrix would stream (which also allows a
+	   borderline matrix to fit resident once snapped). */
+
+	snap_frac = nc2_colbits_snap(obj, &snap_given);
+	if (!(plan->colbits && !plan->col_bits_force)) {
+		if (snap_given)
+			logprintf(obj, "note: colbits_snap only applies with "
+					"colbits=1 and no col_bits=N; ignoring it\n");
+		snap_frac = 0;
+	}
+
+	/* what the sparse blocks may use (sparse_room), and when
+	   streaming, less a margin; there is no margin with max_gpu_mem.
+	   stream_frac=F streams at least that fraction of the sparse
+	   matrix and stream_slots=N sets the number of staging buffers */
+
+	free_mem = vectors = avail = 0;
+	if (!d->use_cudamanaged) {
+		avail = sparse_room(obj, p, &free_mem, &vectors, &limited);
+		if (limited)
+			margin = 0;
+		plan->budget = avail > margin ? avail - margin : 0;
+
+		if (obj->nfs_args != NULL &&
+		    (tmp = strstr(obj->nfs_args, "stream_frac=")) != NULL) {
+			plan->frac = atof(tmp + 12);
+			if (!(plan->frac > 0))		/* also catches NaN */
+				plan->frac = 0;
+			if (plan->frac > 1)
+				plan->frac = 1;
+		}
+		if (obj->nfs_args != NULL &&
+		    (tmp = strstr(obj->nfs_args, "stream_slots=")) != NULL)
+			plan->max_slots = MIN(16, MAX(2, atoi(tmp + 13)));
+	}
+
 	/* every block's extent and size, forward and (two-copy)
 	   transpose; gpu_matrix_init builds exactly these */
+
+	if (snap_frac > 0 && snap_given)
+		plan->snap_frac = snap_frac;
 
 	plan_forward_blocks(p, plan);
 	if (!d->single_copy)
 		plan_trans_blocks(p, plan);
+
+	fit_cost = plan_fit_cost(plan);
+	if (snap_frac > 0 && !snap_given) {
+		if (d->use_cudamanaged ||
+		    (plan->frac == 0 && fit_cost <= avail)) {
+			snap_skipped_resident = 1;
+		}
+		else {
+			plan->num_blocks = 0;
+			plan->num_forward = 0;
+			plan->snapped = 0;
+			plan->snap_saved = 0;
+			plan->snap_frac = snap_frac;
+			plan_forward_blocks(p, plan);
+			if (!d->single_copy)
+				plan_trans_blocks(p, plan);
+			fit_cost = plan_fit_cost(plan);
+		}
+	}
+
+	if (plan->colbits && !plan->col_bits_force && plan->num_forward > 0) {
+		uint32 last = plan->num_forward - 1;
+
+		if (plan->snap_frac > 0)
+			logprintf(obj, "colbits: %u/%u forward blocks snapped "
+				"to power-of-two widths (colbits_snap=%.2f, "
+				"%.1f MiB saved); last block %u columns "
+				"at %u bits\n", plan->snapped, plan->num_forward,
+				plan->snap_frac, plan->snap_saved / 1048576,
+				plan->size[last], plan->col_bits[last]);
+		else if (snap_skipped_resident)
+			logprintf(obj, "colbits: matrix fits on the GPU; "
+				"skipping power-of-two block snapping\n");
+		else
+			logprintf(obj, "colbits: power-of-two block widths "
+				"off (colbits_snap=0)\n");
+	}
 
 	/* in auto mode the engine picks a kernel per gather block; log the
 	   split so runs built with different cutoffs can be told apart */
@@ -1186,30 +1547,6 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 					"use_managed=1\n");
 		return;
 	}
-
-	/* what the sparse blocks may use (sparse_room), and when
-	   streaming, less a margin; there is no margin with max_gpu_mem.
-	   stream_frac=F streams at least that fraction of the sparse
-	   matrix and stream_slots=N sets the number of staging buffers */
-
-	avail = sparse_room(obj, p, &free_mem, &vectors, &limited);
-	if (limited)
-		margin = 0;
-	plan->budget = avail > margin ? avail - margin : 0;
-
-	if (obj->nfs_args != NULL &&
-	    (tmp = strstr(obj->nfs_args, "stream_frac=")) != NULL) {
-		plan->frac = atof(tmp + 12);
-		if (!(plan->frac > 0))		/* also catches NaN */
-			plan->frac = 0;
-		if (plan->frac > 1)
-			plan->frac = 1;
-	}
-	if (obj->nfs_args != NULL &&
-	    (tmp = strstr(obj->nfs_args, "stream_slots=")) != NULL)
-		plan->max_slots = MIN(16, MAX(2, atoi(tmp + 13)));
-
-	fit_cost = plan_fit_cost(plan);
 
 	logprintf(obj, "GPU memory: %.0f MB free, %.0f MB for vectors, "
 			"%.0f MB for sparse matrix blocks (%.0f MB needed)\n",
