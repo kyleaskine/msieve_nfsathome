@@ -53,45 +53,45 @@ class Decisions(unittest.TestCase):
     def test_followups(self):
         with tempfile.TemporaryDirectory() as tmp:
             rows = [row("25M", 128, "single", 300, "single_copy=1", streamed=4000),
-                    row("25M", 128, "single-col24", 400, "single_copy=1 col24=1", streamed=1000),
-                    row("25M", 128, "two-col24", 350, "col24=1", streamed=2000),
+                    row("25M", 128, "single-colbits", 400, "single_copy=1 colbits=1", streamed=1000),
+                    row("25M", 128, "two-colbits", 350, "colbits=1", streamed=2000),
                     row("7M", 128, "single", 900, "single_copy=1")]
             d = tune_dir(tmp, rows)
             self.assertIsNone(tune_report.Tune(d).followup("7M", "128"))
             self.assertEqual(tune_report.Tune(d).followup("25M", "128"),
-                             ("single-col24-rowbits", "single_copy=1 col24=1 rowbits=1"))
+                             ("single-colbits-rowbits", "single_copy=1 colbits=1 rowbits=1"))
             # Rowbits did not improve throughput, even though it fit.
-            rows.append(row("25M", 128, "single-col24-rowbits", 390,
-                            "single_copy=1 col24=1 rowbits=1"))
+            rows.append(row("25M", 128, "single-colbits-rowbits", 390,
+                            "single_copy=1 colbits=1 rowbits=1"))
             d = tune_dir(tmp, rows)
             self.assertEqual(tune_report.Tune(d).followup("25M", "128"),
-                             ("single-col24-hc", "single_copy=1 col24=1 host_check=1"))
-            rows.append(row("25M", 128, "single-col24-hc", 410,
-                            "single_copy=1 col24=1 host_check=1", streamed=900))
+                             ("single-colbits-hc", "single_copy=1 colbits=1 host_check=1"))
+            rows.append(row("25M", 128, "single-colbits-hc", 410,
+                            "single_copy=1 colbits=1 host_check=1", streamed=900))
             d = tune_dir(tmp, rows)
             self.assertIsNone(tune_report.Tune(d).followup("25M", "128"))
 
     def test_followup_when_nothing_fit(self):
         with tempfile.TemporaryDirectory() as tmp:
             rows = [row("36M", 256, "single", None, "single_copy=1"),
-                    row("36M", 256, "single-col24", None, "single_copy=1 col24=1")]
+                    row("36M", 256, "single-colbits", None, "single_copy=1 colbits=1")]
             d = tune_dir(tmp, rows)
             self.assertEqual(tune_report.Tune(d).followup("36M", "256"),
-                             ("single-col24-rowbits-hc", tune_report.LEAN))
-            rows.append(row("36M", 256, "single-col24-rowbits-hc", None,
+                             ("single-colbits-rowbits-hc", tune_report.LEAN))
+            rows.append(row("36M", 256, "single-colbits-rowbits-hc", None,
                             tune_report.LEAN))
             self.assertIsNone(tune_report.Tune(tune_dir(tmp, rows)).followup("36M", "256"))
             # if LEAN hit NORAM, dropping rowbits needs more RAM and should not run
-            rows[-1] = row("36M", 256, "single-col24-rowbits-hc", None,
+            rows[-1] = row("36M", 256, "single-colbits-rowbits-hc", None,
                            tune_report.LEAN, status="NORAM")
             self.assertIsNone(tune_report.Tune(tune_dir(tmp, rows)).followup("36M", "256"))
             # if LEAN was SKIP (e.g. -B prebuilt without rowbits or >31 nnz/row),
-            # fall back to single_copy=1 col24=1 host_check=1
-            rows[-1] = row("36M", 256, "single-col24-rowbits-hc", None,
+            # fall back to single_copy=1 colbits=1 host_check=1
+            rows[-1] = row("36M", 256, "single-colbits-rowbits-hc", None,
                            tune_report.LEAN, status="SKIP")
             self.assertEqual(tune_report.Tune(tune_dir(tmp, rows)).followup("36M", "256"),
-                             ("single-col24-hc", tune_report.LEAN_NO_ROWBITS))
-            rows.append(row("36M", 256, "single-col24-hc", None,
+                             ("single-colbits-hc", tune_report.LEAN_NO_ROWBITS))
+            rows.append(row("36M", 256, "single-colbits-hc", None,
                             tune_report.LEAN_NO_ROWBITS))
             self.assertIsNone(tune_report.Tune(tune_dir(tmp, rows)).followup("36M", "256"))
             # out of host RAM: host_check would not help
@@ -102,12 +102,12 @@ class Decisions(unittest.TestCase):
     def test_followup_on_top_of_rowbits_when_it_wins(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = tune_dir(tmp, [
-                row("45M", 128, "single-col24", 150, "single_copy=1 col24=1", streamed=9000),
-                row("45M", 128, "single-col24-rowbits", 170, "single_copy=1 col24=1 rowbits=1",
+                row("45M", 128, "single-colbits", 150, "single_copy=1 colbits=1", streamed=9000),
+                row("45M", 128, "single-colbits-rowbits", 170, "single_copy=1 colbits=1 rowbits=1",
                     streamed=7000)])
             self.assertEqual(tune_report.Tune(d).followup("45M", "128"),
-                             ("single-col24-rowbits-hc",
-                              "single_copy=1 col24=1 rowbits=1 host_check=1"))
+                             ("single-colbits-rowbits-hc",
+                              "single_copy=1 colbits=1 rowbits=1 host_check=1"))
 
     def test_rowbits_followup_respects_tile_index(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,15 +119,15 @@ class Decisions(unittest.TestCase):
     def test_repeats(self):
         with tempfile.TemporaryDirectory() as tmp:
             rows = [row("7M", 128, "a", 1000, "single_copy=1"),
-                    row("7M", 128, "b", 990, "single_copy=1 col24=1"),
+                    row("7M", 128, "b", 990, "single_copy=1 colbits=1"),
                     row("7M", 128, "c", 900, ""),
                     row("7M", 256, "d", 950, "single_copy=1"),
-                    row("7M", 256, "e", 800, "col24=1")]
+                    row("7M", 256, "e", 800, "colbits=1")]
             d = tune_dir(tmp, rows)
             picked = [(c.vbits, c.setting) for c in tune_report.Tune(d).repeats("7M", 3)]
             self.assertEqual(picked, [("128", "a"), ("128", "b")])
             # b already has two runs; a is still close to it
-            rows.append(row("7M", 128, "b", 1000, "single_copy=1 col24=1"))
+            rows.append(row("7M", 128, "b", 1000, "single_copy=1 colbits=1"))
             d = tune_dir(tmp, rows)
             picked = [(c.vbits, c.setting) for c in tune_report.Tune(d).repeats("7M", 3)]
             self.assertEqual(picked, [("128", "a")])
@@ -137,19 +137,19 @@ class Decisions(unittest.TestCase):
             # MB needed decides, not the GPU memory used (which counts
             # staging buffers) or what streamed
             rows = [row("7M", 128, "single", 1000, "single_copy=1", sparse=2000, needed=3000),
-                    row("7M", 128, "single-col24", 995, "single_copy=1 col24=1", sparse=2100,
+                    row("7M", 128, "single-colbits", 995, "single_copy=1 colbits=1", sparse=2100,
                         needed=2300)]
             d = tune_dir(tmp, rows)
-            self.assertEqual(getattr(tune_report.Tune(d).winner("7M", "128"), "setting", None), "single-col24")
+            self.assertEqual(getattr(tune_report.Tune(d).winner("7M", "128"), "setting", None), "single-colbits")
             rows.append(row("7M", 128, "two", 1020, "", needed=6000))
             d = tune_dir(tmp, rows)
             self.assertEqual(getattr(tune_report.Tune(d).winner("7M", "128"), "setting", None), "two")
             # host_check leaves the matrix as it is but streams less
             d = tune_dir(tmp, [
-                row("35M", 128, "rowbits", 323.3, "single_copy=1 col24=1 rowbits=1",
+                row("35M", 128, "rowbits", 323.3, "single_copy=1 colbits=1 rowbits=1",
                     needed=11988, streamed=7650),
                 row("35M", 128, "rowbits-hc", 323.4,
-                    "single_copy=1 col24=1 rowbits=1 host_check=1", needed=11988,
+                    "single_copy=1 colbits=1 rowbits=1 host_check=1", needed=11988,
                     streamed=7294)])
             self.assertEqual(getattr(tune_report.Tune(d).winner("35M", "128"), "setting", None),
                              "rowbits-hc")
@@ -172,11 +172,11 @@ class Decisions(unittest.TestCase):
 
     def test_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
-            raw, col24, rowbits = "single_copy=1", "single_copy=1 col24=1", \
-                "single_copy=1 col24=1 rowbits=1"
+            raw, colbits, rowbits = "single_copy=1", "single_copy=1 colbits=1", \
+                "single_copy=1 colbits=1 rowbits=1"
             rows = []
-            for size, p, winner in (("7M", 0.3, raw), ("14M", 0.6, raw), ("25M", 1.4, col24),
-                                    ("35M", 2.5, col24), ("45M", 4.0, rowbits)):
+            for size, p, winner in (("7M", 0.3, raw), ("14M", 0.6, raw), ("25M", 1.4, colbits),
+                                    ("35M", 2.5, colbits), ("45M", 4.0, rowbits)):
                 rows.append(row(size, 128, "single", 100, raw, blocks=1000, needed=p * 1000))
                 if winner != raw:
                     rows.append(row(size, 128, "w", 200, winner, blocks=1000))
@@ -189,9 +189,9 @@ class Decisions(unittest.TestCase):
             lines = (d / "la_defaults.txt").read_text().splitlines()
             self.assertEqual([l for l in lines if l.startswith("rule ")], [
                 "rule 0.000 1.000 single_copy=1",
-                "rule 1.000 3.162 single_copy=1 col24=1",
+                "rule 1.000 3.162 single_copy=1 colbits=1",
                 # not past 60M, where nothing fit
-                "rule 3.162 9.000 single_copy=1 col24=1 rowbits=1"])
+                "rule 3.162 9.000 single_copy=1 colbits=1 rowbits=1"])
             self.assertIn("nofit 60M 7000000 103.59 9.000 NOFIT", lines)
             self.assertIn("gpu Test GPU", lines)
             self.assertIn("build make all CUDA=120 VBITS=128", lines)
@@ -199,31 +199,31 @@ class Decisions(unittest.TestCase):
 
     def test_nofit_with_a_host_ram_failure_ends_the_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
-            col24 = "single_copy=1 col24=1"
+            colbits = "single_copy=1 colbits=1"
             d = tune_dir(tmp, [
                 row("25M", 128, "single", 100, "single_copy=1", blocks=1000, needed=1400),
-                row("25M", 128, "single-col24", 200, col24, blocks=1000),
+                row("25M", 128, "single-colbits", 200, colbits, blocks=1000),
                 row("60M", 128, "single", None, "single_copy=1", blocks=1000, needed=9000),
-                row("60M", 128, "single-col24", None, col24),
-                row("60M", 128, "single-col24-rowbits-hc", None, tune_report.LEAN,
+                row("60M", 128, "single-colbits", None, colbits),
+                row("60M", 128, "single-colbits-rowbits-hc", None, tune_report.LEAN,
                     status="NORAM")])
             with contextlib.redirect_stdout(io.StringIO()):
                 tune_report.main(["", "report", str(d)])
             lines = (d / "la_defaults.txt").read_text().splitlines()
             self.assertIn("nofit 60M 7000000 103.59 9.000 NOFIT/NORAM", lines)
-            self.assertIn("rule 0.000 9.000 single_copy=1 col24=1", lines)
+            self.assertIn("rule 0.000 9.000 single_copy=1 colbits=1", lines)
 
     def test_followup_replaces_a_flag_set_to_0(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = tune_dir(tmp, [row("45M", 128, "nopack", 150,
-                                   "single_copy=1 col24=1 colbits=0 rowbits=0 host_check=0",
+                                   "single_copy=1 colbits=1 col24=0 rowbits=0 host_check=0",
                                    streamed=9000)])
             tune = tune_report.Tune(d)
             self.assertEqual(getattr(tune.winner("45M", "128"), "args", None),
-                             frozenset(["single_copy=1", "col24=1"]))
+                             frozenset(["single_copy=1", "colbits=1"]))
             self.assertEqual(tune.followup("45M", "128"),
                              ("nopack-rowbits",
-                              "single_copy=1 col24=1 colbits=0 host_check=0 rowbits=1"))
+                              "single_copy=1 colbits=1 col24=0 host_check=0 rowbits=1"))
 
     def test_install_needs_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -297,7 +297,7 @@ class Decisions(unittest.TestCase):
     def test_settings_from_the_first_definition(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = tune_dir(tmp, [], "host: a\nsetting nnz: block_nnz=1\n\n"
-                         "run again in this directory:\nhost: b\nsetting nnz: col24=1\n")
+                         "run again in this directory:\nhost: b\nsetting nnz: colbits=1\n")
             env, settings = tune_report.read_environment(d)
             self.assertEqual((env["host"], settings["nnz"]), ("b", "block_nnz=1"))
 
@@ -307,7 +307,7 @@ class Decisions(unittest.TestCase):
                     row("7M", 128, "nnz", 995, "single_copy=1 block_nnz=1"),
                     # run again with -v 128 and nnz redefined
                     row("7M", 128, "single", 1000, "single_copy=1"),
-                    row("7M", 128, "nnz", 700, "single_copy=1 col24=1")]
+                    row("7M", 128, "nnz", 700, "single_copy=1 colbits=1")]
             d = tune_dir(tmp, rows)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -315,7 +315,7 @@ class Decisions(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
             labels = sorted(c.label for c in tune_report.Tune(d).at("7M", "128"))
             self.assertEqual(labels, ["nnz [single_copy=1 block_nnz=1]",
-                                      "nnz [single_copy=1 col24=1]", "single"])
+                                      "nnz [single_copy=1 colbits=1]", "single"])
 
     def test_a_host_ram_failure_does_not_end_a_rule(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -402,10 +402,10 @@ class Reader(unittest.TestCase):
     def test_rules_from_a_tune(self):
         d = Path(self.tmp.name) / "tune"
         d.mkdir()
-        raw, col24, rowbits = "single_copy=1", "single_copy=1 col24=1", \
-            "single_copy=1 col24=1 rowbits=1 host_check=1"
+        raw, colbits, rowbits = "single_copy=1", "single_copy=1 colbits=1", \
+            "single_copy=1 colbits=1 rowbits=1 host_check=1"
         rows = []
-        for size, p, winner in (("7M", 0.3, raw), ("25M", 1.4, col24), ("45M", 4.0, rowbits)):
+        for size, p, winner in (("7M", 0.3, raw), ("25M", 1.4, colbits), ("45M", 4.0, rowbits)):
             rows.append(row(size, 128, "single", 100, raw, blocks=1000, needed=p * 1000))
             if winner != raw:
                 rows.append(row(size, 128, "w", 200, winner, blocks=1000))
@@ -416,7 +416,7 @@ class Reader(unittest.TestCase):
             tune_report.main(["", "report", str(d)])
         path = d / "la_defaults.txt"
         self.assertEqual(self.read(path, "Test GPU", 128, 0.5, 1.0, 2.37, 5, 9, 20), [
-            raw, col24, rowbits, rowbits, "past 9", "past 9"])
+            raw, colbits, rowbits, rowbits, "past 9", "past 9"])
         self.assertEqual(self.read(path, "", 128, 0.5), [raw])
         self.assertEqual(self.read(path, "Other GPU", 128, 0.5), [
             "not used: %s was tuned on a Test GPU, not this Other GPU" % path])
@@ -427,16 +427,18 @@ class Reader(unittest.TestCase):
     def test_two_copies_and_other_arguments(self):
         path = Path(self.tmp.name) / "la_defaults.txt"
         path.write_text("format 1\ngpu G\n\nvbits 256\nrule 0.000 1.000\n"
+                        # quiet compatibility alias: col24=1 -> colbits=1
                         "rule 1.000 2.000 single_copy=1 block_nnz=1000 col24=1\n"
                         "rule 2.000 3.000 single_copy=1 col24=0 colbits=0 rowbits=1 row16=0\n"
-                        "rule 3.000 3.500 single_copy=1 colbits=1 rowbits=1\n"
+                        "rule 3.000 3.250 single_copy=1 col24=1 colbits=0\n"
+                        "rule 3.250 3.500 single_copy=1 colbits=1 rowbits=1\n"
                         "rule 3.500 4.000 single_copy=1 row16=1 rowbits=0\n"
                         # compatibility alias: old la_defaults.txt with row16=1 -> rowbits=1
                         "rule 4.000 inf single_copy=1 row16=1\n")
         # inf: no GPU memory left for the matrix, still in the last rule
-        self.assertEqual(self.read(path, "G", 256, 0.5, 1.5, 2.5, 3.25, 3.75, 4.5, "inf"), [
-            "(msieve defaults: two copies)", "single_copy=1 col24=1 | block_nnz=1000",
-            "single_copy=1 rowbits=1", "single_copy=1 colbits=1 rowbits=1",
+        self.assertEqual(self.read(path, "G", 256, 0.5, 1.5, 2.5, 3.1, 3.3, 3.75, 4.5, "inf"), [
+            "(msieve defaults: two copies)", "single_copy=1 colbits=1 | block_nnz=1000",
+            "single_copy=1 rowbits=1", "single_copy=1", "single_copy=1 colbits=1 rowbits=1",
             "single_copy=1", "single_copy=1 rowbits=1", "single_copy=1 rowbits=1"])
         # CUDA's name is cut to 31 characters
         long = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
@@ -468,6 +470,9 @@ rate, sparse, streamed, blocks, needed = spec.get("%s %s %s" % (label, vbits, nc
                                                   [500, 1000, 0, 9000, 1000])
 with open(opt["-l"], "a") as log:
     log.write("using VBITS=%s\n" % vbits)
+    if "colbits=1" in nc2.split() and not os.environ.get("FAKE_IGNORE_COLBITS"):
+        log.write("packed CSR: 5/5 blocks with 16..20-bit columns, 0/5 with compressed rows; "
+                  "100.0 MiB saved across all blocks\n")
     if "rowbits=1" in nc2.split() and not os.environ.get("FAKE_IGNORE_ROWBITS"):
         log.write("SpMV row bitstream: 5/5 blocks\n")
     log.write("GPU memory: 11000 MB free, 1000 MB for vectors, %d MB for sparse matrix "
@@ -505,17 +510,17 @@ class Integration(unittest.TestCase):
             fake = root / "bin" / "v128" / "msieve"
             fake.write_text(FAKE_MSIEVE)
             fake.chmod(0o755)
-            raw, col24 = "single_copy=1", "col24=1 single_copy=1"
+            raw, colbits = "single_copy=1", "colbits=1 single_copy=1"
             spec = {
                 # fits: two equal settings, rerun once each (the others are
             # more than 10% apart)
                 "0.02M 128 " + raw: [1000, 3000, 0, 9000, 3000],
-                "0.02M 128 " + col24: [1000, 2300, 0, 9000, 2300],
+                "0.02M 128 " + colbits: [1000, 2300, 0, 9000, 2300],
                 # Rowbits is faster than raw on the streamed matrix.
                 "0.04M 128 " + raw: [300, 8000, 4000, 8000, 12000],
-                "0.04M 128 " + col24: [400, 8000, 1000, 8000, 9000],
-                "0.04M 128 col24=1 rowbits=1 single_copy=1": [500, 7600, 350, 8000, 8100],
-                "0.04M 128 col24=1 host_check=1 rowbits=1 single_copy=1":
+                "0.04M 128 " + colbits: [400, 8000, 1000, 8000, 9000],
+                "0.04M 128 colbits=1 rowbits=1 single_copy=1": [500, 7600, 350, 8000, 8100],
+                "0.04M 128 colbits=1 host_check=1 rowbits=1 single_copy=1":
                     [600, 7600, 0, 8300, 8100],
             }
             (root / "spec.json").write_text(json.dumps(spec))
@@ -524,7 +529,7 @@ class Integration(unittest.TestCase):
             out = root / "out"
             result = subprocess.run(
                 ["bash", str(TOOLS / "tune_la.sh"), "-s", "0.02 0.04", "-v", "128",
-                 "-c", "single single-col24", "-T", "4", "-W", "1", "-t", "1",
+                 "-c", "single single-colbits", "-T", "4", "-W", "1", "-t", "1",
                  # equal fake rates measure a few % apart on a busy machine
                  "-m", "10",
                  "-B", str(root / "bin"), "-o", str(out), "-L", str(root)],
@@ -539,28 +544,29 @@ class Integration(unittest.TestCase):
             runs = [(r[0], r[4]) for r in rows]
             self.assertTrue(all(r[5] == "OK" for r in rows), result.stdout[-3000:])
             self.assertEqual(sorted(runs), sorted([
-                ("0.02M", "single"), ("0.02M", "single-col24"),
-                ("0.02M", "single"), ("0.02M", "single-col24"),
-                ("0.04M", "single"), ("0.04M", "single-col24"),
-                ("0.04M", "single-col24-rowbits"),
-                ("0.04M", "single-col24-rowbits-hc")]))
-            last = next(r for r in rows if r[4] == "single-col24-rowbits-hc")
+                ("0.02M", "single"), ("0.02M", "single-colbits"),
+                ("0.02M", "single"), ("0.02M", "single-colbits"),
+                ("0.04M", "single"), ("0.04M", "single-colbits"),
+                ("0.04M", "single-colbits-rowbits"),
+                ("0.04M", "single-colbits-rowbits-hc")]))
+            last = next(r for r in rows if r[4] == "single-colbits-rowbits-hc")
             self.assertEqual(last[17:20], ["8300", "8100",
-                                           "single_copy=1 col24=1 rowbits=1 host_check=1"])
+                                           "single_copy=1 colbits=1 rowbits=1 host_check=1"])
             defaults = (out / "la_defaults.txt").read_text().splitlines()
             self.assertIn("recommended_vbits 128", defaults)
             self.assertIn("gpu Fake GPU", defaults)
             rules = [l for l in defaults if l.startswith("rule ")]
             self.assertEqual(rules[-1],
-                             "rule 1.000 inf single_copy=1 col24=1 rowbits=1 host_check=1")
+                             "rule 1.000 inf single_copy=1 colbits=1 rowbits=1 host_check=1")
             self.assertEqual((out / "report.txt").read_text().count("<- build this"), 1)
             # report-only mode rewrites the same files
             (out / "la_defaults.txt").unlink()
             subprocess.run(["bash", str(TOOLS / "tune_la.sh"), "-r", str(out)], env=env,
                            stdout=subprocess.DEVNULL, check=True, timeout=60)
             self.assertTrue((out / "la_defaults.txt").exists())
-            # A prebuilt binary that ignores rowbits cannot supply a winning
-            # rowbits measurement. The second session appends to the same tune.
+            # A prebuilt binary that ignores rowbits or colbits cannot supply
+            # a winning measurement for them. The extra sessions append to the
+            # same tune.
             result = subprocess.run(
                 ["bash", str(TOOLS / "tune_la.sh"), "-s", "0.02", "-v", "128",
                  "-c", "single", "-A", "ignored=single_copy=1 rowbits=1",
@@ -573,9 +579,21 @@ class Integration(unittest.TestCase):
             again = (out / "results.tsv").read_text().splitlines()[1:]
             self.assertEqual(len(again), len(rows) + 2)
             self.assertEqual(again[-1].split("\t")[4:6], ["ignored", "SKIP"])
+            result = subprocess.run(
+                ["bash", str(TOOLS / "tune_la.sh"), "-s", "0.02", "-v", "128",
+                 "-c", "single", "-A", "ignored-cb=single_copy=1 colbits=1",
+                 "-T", "2", "-W", "1", "-t", "1", "-m", "10",
+                 "-B", str(root / "bin"), "-o", str(out), "-L", str(root)],
+                env=dict(env, FAKE_IGNORE_COLBITS="1"), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
+                timeout=600)
+            self.assertEqual(result.returncode, 0, result.stdout[-3000:])
+            again = (out / "results.tsv").read_text().splitlines()[1:]
+            self.assertEqual(len(again), len(rows) + 4)
+            self.assertEqual(again[-1].split("\t")[4:6], ["ignored-cb", "SKIP"])
             environment = (out / "environment.txt").read_text()
             self.assertIn("run again in this directory:", environment)
-            self.assertIn("setting single-col24: single_copy=1 col24=1", environment)
+            self.assertIn("setting single-colbits: single_copy=1 colbits=1", environment)
             # the file it replaced is kept
             self.assertTrue((root / "la_defaults.txt.prev").exists())
 

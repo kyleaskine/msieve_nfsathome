@@ -14,8 +14,6 @@
 extern "C" void *spmv_engine_init(int *);
 extern "C" void spmv_engine_free(void *);
 extern "C" void spmv_engine_set_kernel(void *, int);
-extern "C" void spmv_engine_run_csr(void *, spmv_data_t *, uint32_t, uint32_t);
-extern "C" void spmv_engine_run_trans_csr(void *, spmv_data_t *, uint32_t, uint32_t);
 extern "C" void spmv_engine_run_bits(void *, spmv_data_t *, uint32_t, uint32_t);
 extern "C" void spmv_engine_run_trans_bits(void *, spmv_data_t *, uint32_t, uint32_t);
 
@@ -26,27 +24,6 @@ static uint64_t state = 0x8b713ccaaa234defULL;
 static uint64_t random_word() {
     state ^= state << 13; state ^= state >> 7; state ^= state << 17;
     return state;
-}
-
-static void test_codecs() {
-    for (uint32_t count = 0; count < 513; count++) {
-        std::vector<uint32_t> encoded((3 * count + 3) / 4 + 1, 0);
-        std::vector<uint32_t> values(count);
-        uint8_t *out = (uint8_t *)encoded.data();
-        for (uint32_t j = 0; j < count; j++) {
-            values[j] = j % 7 == 0 ? 0xffffff : random_word() & 0xffffff;
-            spmv_col24_put(out, j, values[j]);
-            for (uint32_t k = 0; k < 3; k++)
-                CHECK(out[3 * j + k] == ((values[j] >> (8 * k)) & 255));
-        }
-        for (uint32_t j = 0; j < count; j++) CHECK(spmv_col24_at(encoded.data(), j) == values[j]);
-    }
-    // 24-bit columns only for blocks whose every local index fits
-    CHECK(spmv_col_bytes(1, 0) == 3);
-    CHECK(spmv_col_bytes(1, 1u << 24) == 3);
-    CHECK(spmv_col_bytes(1, (1u << 24) + 1) == 4);
-    CHECK(spmv_col_bytes(1, UINT32_MAX) == 4);
-    CHECK(spmv_col_bytes(0, 100) == 4);
 }
 
 static uint32_t colbits_pattern(uint32_t idx, uint32_t mask) {
@@ -402,74 +379,10 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape,
     GPU(cudaMalloc(&dx, input.size() * sizeof(v_t)));
     GPU(cudaMalloc(&dy, input.size() * sizeof(v_t)));
     GPU(cudaMemcpy(dx, input.data(), input.size() * sizeof(v_t), cudaMemcpyHostToDevice));
-    for (uint32_t cb : {4u, 3u}) for (uint32_t rf : {SPMV_ROWS_U32, SPMV_ROWS_BITS}) {
-        if (rf == SPMV_ROWS_BITS && !indexed) continue;
-        size_t rb = rf == SPMV_ROWS_BITS ? spmv_rowbits_bytes(ptr.back(), rows) :
-                    ptr.size() * 4;
-        std::vector<uint32_t> row((rb + 3) / 4, 0);
-        if (rf == SPMV_ROWS_BITS) spmv_pack_rowbits(row.data(), ptr.data(), rows);
-        else memcpy(row.data(), ptr.data(), rb);
-        size_t words = spmv_col_words(idx.size(), cb);
-        size_t tile_words = indexed ? spmv_tile_row_bytes(idx.size()) / 4 : 0;
-        std::vector<uint32_t> col(std::max((size_t)1, words + tile_words), 0);
-        if (cb == 4 && !idx.empty()) memcpy(col.data(), idx.data(), idx.size() * 4);
-        else for (size_t j = 0; j < idx.size(); j++)
-            spmv_col24_put(col.data(), j, idx[j]);
-        if (indexed)
-            spmv_pack_tile_rows(col.data() + words, ptr.data(), rows);
-        const uint32_t format = rf | (indexed ? SPMV_ROWS_TILE_INDEX : 0);
-        uint32_t *dr, *dc;
-        GPU(cudaMalloc(&dr, rb)); GPU(cudaMalloc(&dc, col.size() * 4));
-        GPU(cudaMemcpy(dr, row.data(), rb, cudaMemcpyHostToDevice));
-        GPU(cudaMemcpy(dc, col.data(), col.size() * 4, cudaMemcpyHostToDevice));
-        int bits;
-        void *engine = spmv_engine_init(&bits);
-        CHECK(bits == VBITS);
-        spmv_data_t data = {};
-        data.vector_in = (CUdeviceptr)dx; data.vector_out = (CUdeviceptr)dy;
-        data.col_entries = (CUdeviceptr)dc; data.row_entries = (CUdeviceptr)dr;
-        data.num_rows = rows; data.num_col_entries = idx.size();
-        if (prime_empty) {
-            uint32_t *empty;
-            GPU(cudaMalloc(&empty, ptr.size() * 4)); GPU(cudaMemset(empty, 0, ptr.size() * 4));
-            spmv_data_t zero = data; zero.row_entries = (CUdeviceptr)empty; zero.num_col_entries = 0;
-            spmv_engine_run_csr(engine, &zero, 4, SPMV_ROWS_U32);
-            GPU(cudaDeviceSynchronize()); GPU(cudaFree(empty));
-        }
-        auto matches_oracle = [&](int mode, int transpose) {
-            spmv_engine_set_kernel(engine, mode);
-            size_t n = transpose ? cols : rows;
-            std::vector<v_t> expected(n), actual(n);
-            for (v_t &v : expected) for (int w = 0; w < VWORDS; w++) v.w[w] = random_word();
-            GPU(cudaMemcpy(dy, expected.data(), n * sizeof(v_t), cudaMemcpyHostToDevice));
-            for (uint32_t r = 0; r < rows; r++) for (uint32_t j = ptr[r]; j < ptr[r + 1]; j++)
-                for (int w = 0; w < VWORDS; w++)
-                    expected[transpose ? idx[j] : r].w[w] ^= input[transpose ? r : idx[j]].w[w];
-            if (transpose) spmv_engine_run_trans_csr(engine, &data, cb, format);
-            else spmv_engine_run_csr(engine, &data, cb, format);
-            GPU(cudaMemcpy(actual.data(), dy, n * sizeof(v_t), cudaMemcpyDeviceToHost));
-            return memcmp(actual.data(), expected.data(), n * sizeof(v_t)) == 0;
-        };
-        for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++)
-            CHECK(matches_oracle(mode, transpose));
-        if (indexed && rf != SPMV_ROWS_BITS && !idx.empty()) {
-            // Point every tile at the last row (empty in every shape). That
-            // stays in bounds, but every kernel that reads the index now
-            // credits all nonzeros to that row, so a pass here would mean
-            // the index was never used.
-            std::vector<uint32_t> wrong(tile_words, rows - 1);
-            GPU(cudaMemcpy(dc + words, wrong.data(), tile_words * 4, cudaMemcpyHostToDevice));
-            for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++)
-                CHECK(!matches_oracle(mode, transpose));
-        }
-        spmv_engine_free(engine); GPU(cudaFree(dr)); GPU(cudaFree(dc));
-    }
 
-    // Verify spmv_engine_run_bits / spmv_engine_run_trans_bits on the identical
-    // matrix and input vector across minimum bit-width, non-byte-aligned widths,
-    // 24-bit, 31-bit, and 32-bit passthrough. Save and restore PRNG state so
-    // the random sequence seen by subsequent test_matrix() calls is unchanged.
-    const uint64_t saved_state = state;
+    // Verify spmv_engine_run_bits / spmv_engine_run_trans_bits on the matrix
+    // across minimum bit-width, non-byte-aligned widths, 24-bit, 31-bit, and
+    // 32-bit passthrough.
     const uint32_t min_bits = spmv_col_bits(cols);
     std::vector<uint32_t> bit_widths = {min_bits};
     for (uint32_t cand : {20u, 24u, 25u, 31u, 32u}) {
@@ -511,7 +424,7 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape,
             spmv_engine_run_bits(engine, &zero, cbits, SPMV_ROWS_U32);
             GPU(cudaDeviceSynchronize()); GPU(cudaFree(empty));
         }
-        auto matches_oracle_bits = [&](int mode, int transpose) {
+        auto matches_oracle = [&](int mode, int transpose) {
             spmv_engine_set_kernel(engine, mode);
             size_t n = transpose ? cols : rows;
             std::vector<v_t> expected(n), actual(n);
@@ -526,16 +439,19 @@ static void test_matrix(uint32_t rows, uint32_t cols, int shape,
             return memcmp(actual.data(), expected.data(), n * sizeof(v_t)) == 0;
         };
         for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++)
-            CHECK(matches_oracle_bits(mode, transpose));
+            CHECK(matches_oracle(mode, transpose));
         if (indexed && rf != SPMV_ROWS_BITS && !idx.empty()) {
+            // Point every tile at the last row (empty in every shape). That
+            // stays in bounds, but every kernel that reads the index now
+            // credits all nonzeros to that row, so a pass here would mean
+            // the index was never used.
             std::vector<uint32_t> wrong(tile_words, rows - 1);
             GPU(cudaMemcpy(dc + words, wrong.data(), tile_words * 4, cudaMemcpyHostToDevice));
             for (int mode = 0; mode <= 2; mode++) for (int transpose = 0; transpose <= 1; transpose++)
-                CHECK(!matches_oracle_bits(mode, transpose));
+                CHECK(!matches_oracle(mode, transpose));
         }
         spmv_engine_free(engine); GPU(cudaFree(dr)); GPU(cudaFree(dc));
     }
-    state = saved_state;
     GPU(cudaFree(dx)); GPU(cudaFree(dy));
 }
 
@@ -546,7 +462,6 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--4g") == 0) run_host_4g = true;
         else if (strcmp(argv[i], "--require-4g") == 0) require_4g = true;
     }
-    test_codecs();
     test_colbits_host();
     test_tile_rows();
     test_rowbits();

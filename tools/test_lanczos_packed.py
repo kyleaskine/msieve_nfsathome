@@ -150,7 +150,7 @@ def main():
     make_job(directory)
     matrix = directory / "synthetic.mat"
     make_matrix(matrix)
-    streamed = "single_copy=1 col24=1 host_check=1 stream_frac=0.6 stream_slots=3"
+    streamed = "single_copy=1 colbits=1 host_check=1 stream_frac=0.6 stream_slots=3"
     baseline_options = "single_copy=1 stream_frac=0.5 stream_slots=2"
 
     def case(name):
@@ -168,8 +168,10 @@ def main():
                           ("rowbits", "rowbits=1 tile_index=1")):
         options = f"{streamed} {storage}"
         expect_all_rowbits = name == "rowbits"
-        run(binary, case(f"{name}-full"), options, expect_transfers=True,
-            expect_all_rowbits=expect_all_rowbits)
+        logged = run(binary, case(f"{name}-full"), options, expect_transfers=True,
+                     expect_all_rowbits=expect_all_rowbits)
+        assert re.search(r"packed CSR: [1-9]\d*/\d+ blocks with \d+(?:\.\.\d+)?-bit columns",
+                         logged), logged
         resumed = case(f"{name}-restart")
         old_dim = copy_checkpoint(Path(str(original) + ".bak.chk"),
                                   Path(str(resumed) + ".chk"))
@@ -183,73 +185,48 @@ def main():
         run(baseline, final, baseline_options, restart=True)
 
     run(binary, case("two-copy"),
-        "col24=1 host_check=1 stream_frac=0.5 stream_slots=2",
+        "colbits=1 host_check=1 stream_frac=0.5 stream_slots=2",
         expect_transfers=True)
-    run(binary, case("resident"), "single_copy=1 col24=1",
+    run(binary, case("resident"), "single_copy=1 colbits=1",
         expect_transfers=False)
-    run(binary, case("rowbits-two-copy"),
-        "single_copy=0 col24=1 rowbits=1 tile_index=1 stream_frac=0.5 stream_slots=2",
+    cb_two = run(binary, case("rowbits-two-copy"),
+        "single_copy=0 colbits=1 rowbits=1 tile_index=1 host_check=1 "
+        "stream_frac=0.5 stream_slots=2",
         expect_transfers=True, expect_all_rowbits=True)
+    assert re.search(r"packed CSR: [1-9]\d*/\d+ blocks with \d+\.\.\d+-bit columns",
+                     cb_two), cb_two
     run(binary, case("rowbits-resident"),
-        "single_copy=1 col24=1 rowbits=1 tile_index=1",
+        "single_copy=1 colbits=1 rowbits=1 tile_index=1",
         expect_transfers=False, expect_all_rowbits=True)
 
     # The first block exceeds 31 entries per row and falls back to raw uint32
     # row pointers, while the shorter last block uses row bits.
     mixed = run(binary, case("rowbits-mixed"),
-        "single_copy=1 col24=1 rowbits=1 tile_index=1",
+        "single_copy=1 colbits=1 rowbits=1 tile_index=1",
         block_nnz=2600000, expect_transfers=False)
     assert "SpMV row bitstream: 1/2 blocks" in mixed, mixed
     assert "1/2 with compressed rows" in mixed, mixed
 
+    # Quiet col24=1 CLI compatibility alias -> colbits=1 (no deprecation note).
+    col24_aliased = run(binary, case("col24-alias"),
+        "single_copy=1 col24=1 host_check=1",
+        expect_transfers=False)
+    assert re.search(r"packed CSR: [1-9]\d*/\d+ blocks with \d+(?:\.\.\d+)?-bit columns",
+                     col24_aliased), col24_aliased
+    assert "deprecated" not in col24_aliased, col24_aliased
+
     # Deprecated row16=1 CLI compatibility alias -> rowbits=1, plus warning
     # fallback to raw uint32 rows when tile_index=0 prevents rowbits.
     aliased = run(binary, case("row16-alias"),
-        "single_copy=1 col24=1 row16=1 host_check=1",
+        "single_copy=1 colbits=1 row16=1 host_check=1",
         expect_transfers=False, expect_all_rowbits=True)
     assert "aliasing row16=1 to rowbits=1" in aliased, aliased
     skipped = run(binary, case("row16-notile"),
-        "single_copy=1 col24=1 row16=1 tile_index=0 host_check=1",
+        "single_copy=1 colbits=1 row16=1 tile_index=0 host_check=1",
         expect_transfers=False)
     assert "aliasing row16=1 to rowbits=1" in skipped, skipped
     assert "warning: row16=1 was aliased to rowbits=1, but tile_index" in skipped, skipped
     assert "no row compression will be used" in skipped, skipped
-
-    # Per-block colbits=1 across streamed/resident, single_copy={0,1},
-    # checkpoint restart interop, and col_bits=24 A/B override.
-    colbits_streamed = ("single_copy=1 colbits=1 rowbits=1 tile_index=1 "
-                        "host_check=1 stream_frac=0.6 stream_slots=3")
-    cb_full = run(binary, case("colbits-streamed"), colbits_streamed,
-                  expect_transfers=True, expect_all_rowbits=True)
-    assert re.search(r"packed CSR: [1-9]\d*/\d+ blocks with \d+(?:\.\.\d+)?-bit columns",
-                     cb_full), cb_full
-    cb_resumed = case("colbits-restart")
-    old_dim = copy_checkpoint(Path(str(original) + ".bak.chk"),
-                              Path(str(cb_resumed) + ".chk"))
-    assert 39000 <= old_dim < 50000
-    run(binary, cb_resumed, colbits_streamed, restart=True, dump_interval=60000,
-        expect_transfers=True, expect_all_rowbits=True)
-    cb_final = case("original-restart-from-colbits")
-    new_dim = copy_checkpoint(Path(str(cb_resumed) + ".chk"),
-                              Path(str(cb_final) + ".chk"))
-    assert old_dim < new_dim < 70000
-    run(baseline, cb_final, baseline_options, restart=True)
-
-    cb_two = run(binary, case("colbits-two-copy"),
-                 "single_copy=0 colbits=1 rowbits=1 tile_index=1 host_check=1 "
-                 "stream_frac=0.5 stream_slots=2",
-                 expect_transfers=True, expect_all_rowbits=True)
-    assert re.search(r"packed CSR: [1-9]\d*/\d+ blocks with \d+\.\.\d+-bit columns",
-                     cb_two), cb_two
-    run(binary, case("colbits-resident"),
-        "single_copy=1 colbits=1 rowbits=1 tile_index=1",
-        expect_transfers=False, expect_all_rowbits=True)
-    cb_forced24 = run(binary, case("colbits-force24"),
-                      "single_copy=1 colbits=1 col_bits=24 host_check=1",
-                      expect_transfers=False)
-    assert "forcing packed column indices to 24 bits" in cb_forced24, cb_forced24
-    assert "with 24-bit columns" in cb_forced24, cb_forced24
-    assert "forward blocks snapped" not in cb_forced24, cb_forced24
 
     # Power-of-two block widths (colbits_snap): ~33.7k-column greedy
     # blocks snap to 2^15. Default skips snapping when resident, snaps
@@ -270,10 +247,16 @@ def main():
     snap_two = run(
         binary, case("colbits-snap-two-copy"),
         "single_copy=0 colbits=1 rowbits=1 tile_index=1 host_check=1 "
-        "stream_frac=0.5 stream_slots=2",
+        "stream_frac=1.0 stream_slots=2",
         block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
     m2 = re.search(r"colbits: (\d+)/(\d+) forward blocks snapped", snap_two)
     assert m2 and 0 < int(m2[1]) <= int(m2[2]), snap_two
+    snap_guard = run(
+        binary, case("colbits-snap-streamed-guard"),
+        "single_copy=0 colbits=1 rowbits=1 tile_index=1 host_check=1 "
+        "stream_frac=0.5 stream_slots=2",
+        block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
+    assert "would not reduce streamed bytes" in snap_guard, snap_guard
     unsnapped = run(
         binary, case("colbits-snap-off"),
         "single_copy=1 colbits=1 rowbits=1 tile_index=1 "

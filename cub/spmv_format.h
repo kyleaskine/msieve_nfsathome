@@ -18,10 +18,6 @@ static inline size_t spmv_tile_row_bytes(uint64_t nnz) {
            sizeof(uint32_t);
 }
 
-static inline size_t spmv_col_words(uint64_t nnz, uint32_t col_bytes) {
-    return (size_t)((nnz * col_bytes + 3) / sizeof(uint32_t));
-}
-
 static inline void spmv_pack_tile_rows(uint32_t *out, const uint32_t *ptr,
                                       uint32_t rows) {
     uint32_t row = 0;
@@ -46,12 +42,6 @@ static inline void spmv_pack_rowbits(uint32_t *out, const uint32_t *ptr,
         uint64_t end = (uint64_t)ptr[r + 1] + r;
         out[end / 32] &= ~(1u << (end % 32));
     }
-}
-
-/* Bytes per local column index in a block num_cols wide: 3 when 24-bit
-   columns were requested and every index fits, else 4 */
-static inline uint32_t spmv_col_bytes(int col24, uint32_t num_cols) {
-    return col24 && num_cols <= (1u << 24) ? 3 : 4;
 }
 
 #ifdef __CUDACC__
@@ -260,21 +250,6 @@ static inline void spmv_unpack_rowbits(uint32_t *out, const uint32_t *data,
         out[r + 1] = (uint32_t)(bit - r);
         ends &= ends - 1;
     }
-}
-
-SPMV_FORMAT_INLINE void spmv_col24_put(void *data, size_t col, uint32_t value) {
-    uint8_t *out = (uint8_t *)data + col * 3;
-    out[0] = (uint8_t)value;
-    out[1] = (uint8_t)(value >> 8);
-    out[2] = (uint8_t)(value >> 16);
-}
-
-SPMV_FORMAT_INLINE uint32_t spmv_col24_at(const uint32_t *data, uint32_t col) {
-    size_t byte = (size_t)col * 3;
-    uint32_t shift = (uint32_t)(byte & 3) * 8;
-    uint32_t value = data[byte / 4] >> shift;
-    if (shift > 8) value |= data[byte / 4 + 1] << (32 - shift);
-    return value & 0xffffffu;
 }
 
 #ifdef __cplusplus

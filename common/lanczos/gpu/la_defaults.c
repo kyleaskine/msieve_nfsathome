@@ -19,7 +19,6 @@ static const struct {
 	unsigned flag;
 } flag_args[] = {
 	{ "single_copy", LA_SINGLE_COPY },
-	{ "col24", LA_COL24 },
 	{ "colbits", LA_COLBITS },
 	{ "rowbits", LA_ROWBITS },
 	{ "host_check", LA_HOST_CHECK },
@@ -59,7 +58,9 @@ static unsigned parse_flags(const char *args, char *other, size_t other_size,
 
 	unsigned flags = 0;
 	unsigned explicit_rowbits = 0;
+	unsigned explicit_colbits = 0;
 	int legacy_row16_on = 0;
+	int legacy_col24_on = 0;
 	size_t used = 0;
 
 	if (other_size > 0)
@@ -85,10 +86,18 @@ static unsigned parse_flags(const char *args, char *other, size_t other_size,
 		if (i < NUM_FLAG_ARGS) {
 			if (flag_args[i].flag == LA_ROWBITS)
 				explicit_rowbits = 1;
+			else if (flag_args[i].flag == LA_COLBITS)
+				explicit_colbits = 1;
 			if (args[len - 1] == '1')
 				flags |= flag_args[i].flag;
 			else
 				flags &= ~flag_args[i].flag;
+		}
+		else if (len == 7 && strncmp(args, "col24=", 6) == 0 &&
+			 (args[6] == '0' || args[6] == '1')) {
+			/* Quiet compatibility alias: col24=1 -> colbits=1
+			   (unless colbits was set explicitly); col24=0 is a no-op */
+			legacy_col24_on = (args[6] == '1');
 		}
 		else if (len == 7 && strncmp(args, "row16=", 6) == 0 &&
 			 (args[6] == '0' || args[6] == '1')) {
@@ -105,6 +114,8 @@ static unsigned parse_flags(const char *args, char *other, size_t other_size,
 		}
 		args += len;
 	}
+	if (!explicit_colbits && legacy_col24_on)
+		flags |= LA_COLBITS;
 	if (!explicit_rowbits && legacy_row16_on) {
 		flags |= LA_ROWBITS;
 		if (saw_row16 != NULL)

@@ -68,8 +68,7 @@ __device__ __forceinline__ v_t warp_xor_reduce(v_t v) {
 
 enum {
     COL_FMT_U32  = 0,
-    COL_FMT_24   = 1,
-    COL_FMT_BITS = 2
+    COL_FMT_BITS = 1
 };
 
 template<int COL_FMT>
@@ -78,8 +77,6 @@ __device__ __forceinline__ uint32_t csr_col(const uint32_t * __restrict__ p,
                                             uint32_t col_mask) {
     if (COL_FMT == COL_FMT_BITS)
         return spmv_colbits_at_packed(p, j, col_bits, col_mask);
-    if (COL_FMT == COL_FMT_24)
-        return spmv_col24_at(p, j);
     return p[j];
 }
 
@@ -477,9 +474,6 @@ static void spmv_dispatch_cols(int kernel, int blocks, int tpb, const uint32_t* 
     if (col_fmt == COL_FMT_BITS)
         spmv_launch_format<TWarpItems, COL_FMT_BITS, ROW_FORMAT, INDEXED>(kernel, blocks, tpb,
                 rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, col_bits, col_mask);
-    else if (col_fmt == COL_FMT_24)
-        spmv_launch_format<TWarpItems, COL_FMT_24, ROW_FORMAT, INDEXED>(kernel, blocks, tpb,
-                rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, 24, 0xffffffu);
     else
         spmv_launch_format<TWarpItems, COL_FMT_U32, ROW_FORMAT, INDEXED>(kernel, blocks, tpb,
                 rowptr, colidx, tile_rows, x, y, num_rows, total_nnz, 32, UINT32_MAX);
@@ -606,29 +600,6 @@ SPMV_API void spmv_engine_run_trans(void* e, spmv_data_t* spmv_data) {
 // msieve uses the tile row index only with engines that report it here.
 SPMV_API uint32_t spmv_engine_row_flags(void) {
     return SPMV_ROWS_TILE_INDEX | SPMV_ROWS_BITS;
-}
-
-static void spmv_run_csr_entry(void* e, spmv_data_t* data, bool trans,
-                               uint32_t col_bytes, uint32_t row_format) {
-    if (col_bytes != 3 && col_bytes != 4) {
-        fprintf(stderr, "Invalid packed SpMV column byte width: %u\n", col_bytes);
-        exit(-1);
-    }
-    spmv_run_common(e, data, trans,
-                    col_bytes == 3 ? COL_FMT_24 : COL_FMT_U32,
-                    col_bytes == 3 ? 24u : 32u,
-                    spmv_col_words(data->num_col_entries, col_bytes),
-                    row_format);
-}
-
-SPMV_API void spmv_engine_run_csr(void* e, spmv_data_t* data,
-                                  uint32_t col_bytes, uint32_t row_format) {
-    spmv_run_csr_entry(e, data, false, col_bytes, row_format);
-}
-
-SPMV_API void spmv_engine_run_trans_csr(void* e, spmv_data_t* data,
-                                        uint32_t col_bytes, uint32_t row_format) {
-    spmv_run_csr_entry(e, data, true, col_bytes, row_format);
 }
 
 static void spmv_run_bits_entry(void* e, spmv_data_t* data, bool trans,

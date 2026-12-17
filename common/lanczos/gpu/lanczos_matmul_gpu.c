@@ -27,8 +27,6 @@ extern void *spmv_engine_init(int *vbits);
 extern void spmv_engine_free(void *engine);
 extern void spmv_engine_run(void *engine, spmv_data_t *spmv_data);
 extern void spmv_engine_run_trans(void *engine, spmv_data_t *spmv_data);
-extern void spmv_engine_run_csr(void *, spmv_data_t *, uint32, uint32);
-extern void spmv_engine_run_trans_csr(void *, spmv_data_t *, uint32, uint32);
 extern void spmv_engine_run_bits(void *, spmv_data_t *, uint32, uint32);
 extern void spmv_engine_run_trans_bits(void *, spmv_data_t *, uint32, uint32);
 extern uint32 spmv_engine_row_flags(void);
@@ -359,31 +357,23 @@ static void radix_sort(entry_idx_t *arr, uint64 n) {
 }
 
 /*-------------------------------------------------------------------*/
-static size_t block_col_words(uint64 num_entries, uint32 col_bytes,
-				uint32 col_bits) {
-
-	if (col_bytes == 3)
-		return spmv_col_words(num_entries, 3);
-	return spmv_colbits_words(num_entries, col_bits);
-}
-
-static size_t col_region_bytes(uint64 num_entries, uint32 col_bytes,
-				uint32 col_bits, uint32 indexed) {
+static size_t col_region_bytes(uint64 num_entries, uint32 col_bits,
+				uint32 indexed) {
 
 	/* Column indices and the optional tile index precede the CSR
 	   row pointers, which start at a 256-byte boundary. */
 
-	size_t bytes = block_col_words(num_entries, col_bytes, col_bits) *
+	size_t bytes = spmv_colbits_words(num_entries, col_bits) *
 			sizeof(uint32);
 	if (indexed)
 		bytes += spmv_tile_row_bytes(num_entries);
 	return (bytes + 255) & ~(size_t)255;
 }
 
-static size_t block_bytes(uint64 num_entries, uint32 col_bytes,
-			uint32 col_bits, size_t row_bytes, uint32 indexed) {
+static size_t block_bytes(uint64 num_entries, uint32 col_bits,
+			size_t row_bytes, uint32 indexed) {
 
-	return col_region_bytes(num_entries, col_bytes, col_bits, indexed) +
+	return col_region_bytes(num_entries, col_bits, indexed) +
 		row_bytes;
 }
 
@@ -401,9 +391,8 @@ static void pack_matrix_block(block_row_t *b,
 	uint32 *row_entries;
 	uint32 indexed = b->row_format & SPMV_ROWS_TILE_INDEX;
 	uint32 row_format = b->row_format & ~SPMV_ROWS_TILE_INDEX;
-	uint32 col_bytes = b->col_bytes;
 	uint32 col_bits = b->col_bits;
-	uint32 use_colbits = (col_bytes != 3 && col_bits < 32);
+	uint32 use_colbits = (col_bits < 32);
 	size_t col_written;
 	spmv_colbits_packer_t col_packer = { 0 };
 
@@ -425,8 +414,7 @@ static void pack_matrix_block(block_row_t *b,
 	   (WSL limits pinned memory), it stays in ordinary memory: its
 	   copies then run several times slower, but the solve goes on */
 
-	b->row_offset = col_region_bytes(num_entries, b->col_bytes,
-					b->col_bits, indexed);
+	b->row_offset = col_region_bytes(num_entries, b->col_bits, indexed);
 	b->bytes = b->row_offset + b->row_bytes;
 	b->streamed = streamed;
 	if (streamed &&
@@ -447,10 +435,10 @@ static void pack_matrix_block(block_row_t *b,
 	}
 	/* Columns are overwritten below (the bit-packer writes whole uint32
 	   words, flushing its final partial word and zeroing the trailing +1
-	   word; col24 writes 3 bytes per entry). Zero only the remaining
-	   padding up to row_offset and any raw uint32 row counts. */
-	col_written = (b->col_bytes == 3) ? (size_t)num_entries * 3 :
-		spmv_colbits_words(num_entries, b->col_bits) * sizeof(uint32);
+	   word). Zero only the remaining padding up to row_offset and any
+	   raw uint32 row counts. */
+	col_written = spmv_colbits_words(num_entries, b->col_bits) *
+			sizeof(uint32);
 	memset(b->host_data + col_written, 0, b->row_offset - col_written);
 	row_entries = row_format != SPMV_ROWS_U32 ?
 		(uint32 *)xcalloc((size_t)num_rows + 1, sizeof(uint32)) :
@@ -486,10 +474,7 @@ static void pack_matrix_block(block_row_t *b,
 				col, num_cols);
 			exit(-1);
 		}
-		if (col_bytes == 3) {
-			spmv_col24_put(b->host_data, (size_t)i, col);
-		}
-		else if (use_colbits) {
+		if (use_colbits) {
 			spmv_colbits_packer_push(&col_packer, col);
 		}
 		else {
@@ -524,7 +509,7 @@ static void pack_matrix_block(block_row_t *b,
 	row_entries[num_rows] = (uint32)num_entries;
 	if (indexed) {
 		uint32 *tiles = (uint32 *)b->host_data +
-			block_col_words(num_entries, b->col_bytes, b->col_bits);
+			spmv_colbits_words(num_entries, b->col_bits);
 		spmv_pack_tile_rows(tiles, row_entries, num_rows);
 	}
 	if (row_format == SPMV_ROWS_BITS)
@@ -720,11 +705,8 @@ typedef struct {
 	size_t *bytes;
 	size_t *row_bytes;
 	uint32 *row_format;
-	uint32 *col_bytes;
 	uint32 *col_bits;
-	uint32 col24;
 	uint32 colbits;
-	uint32 col_bits_force;
 	uint32 rowbits;
 	uint32 tile_index;      /* SPMV_ROWS_TILE_INDEX or 0 */
 
@@ -755,8 +737,7 @@ static void plan_init(block_plan_t *plan, const msieve_obj *obj,
 /*-------------------------------------------------------------------*/
 static size_t plan_block_layout(const block_plan_t *plan, uint32 size,
 			uint64 nnz, uint32 num_rows, size_t *row_bytes,
-			uint32 *row_format, uint32 *col_bytes,
-			uint32 *col_bits) {
+			uint32 *row_format, uint32 *col_bits) {
 
 	/* the formats and packed size of a block of SIZE columns (rows
 	   for the transpose) with NNZ nonzeros over NUM_ROWS rows */
@@ -770,21 +751,8 @@ static size_t plan_block_layout(const block_plan_t *plan, uint32 size,
 			*row_format = SPMV_ROWS_BITS | plan->tile_index;
 		}
 	}
-	if (plan->colbits) {
-		uint32 min_bits = spmv_col_bits(size);
-		*col_bytes = 4;
-		if (plan->col_bits_force)
-			*col_bits = (min_bits <= plan->col_bits_force) ?
-						plan->col_bits_force : 32u;
-		else
-			*col_bits = min_bits;
-	}
-	else {
-		*col_bytes = spmv_col_bytes(plan->col24, size);
-		*col_bits = 32u;
-	}
-	return block_bytes(nnz, *col_bytes, *col_bits, *row_bytes,
-				plan->tile_index);
+	*col_bits = plan->colbits ? spmv_col_bits(size) : 32u;
+	return block_bytes(nnz, *col_bits, *row_bytes, plan->tile_index);
 }
 
 /*-------------------------------------------------------------------*/
@@ -818,8 +786,6 @@ static void plan_add_block(block_plan_t *plan, uint32 start, uint32 size,
 					plan->alloc * sizeof(size_t));
 		plan->row_format = (uint32 *)xrealloc(plan->row_format,
 					plan->alloc * sizeof(uint32));
-		plan->col_bytes = (uint32 *)xrealloc(plan->col_bytes,
-					plan->alloc * sizeof(uint32));
 		plan->col_bits = (uint32 *)xrealloc(plan->col_bits,
 					plan->alloc * sizeof(uint32));
 	}
@@ -828,7 +794,7 @@ static void plan_add_block(block_plan_t *plan, uint32 start, uint32 size,
 	plan->nnz[n] = nnz;
 	plan->bytes[n] = plan_block_layout(plan, size, nnz, num_rows,
 				plan->row_bytes + n, plan->row_format + n,
-				plan->col_bytes + n, plan->col_bits + n);
+				plan->col_bits + n);
 	plan->num_blocks++;
 }
 
@@ -849,7 +815,6 @@ static void plan_free(block_plan_t *plan) {
 	free(plan->bytes);
 	free(plan->row_bytes);
 	free(plan->row_format);
-	free(plan->col_bytes);
 	free(plan->col_bits);
 	free(plan->streamed);
 	memset(plan, 0, sizeof(block_plan_t));
@@ -891,13 +856,13 @@ static double snap_cost(const block_plan_t *plan, uint32 size,
 	/* what a forward block costs in the plan's memory accounting */
 
 	size_t row_bytes;
-	uint32 row_format, col_bytes, col_bits;
+	uint32 row_format, col_bits;
 
 	if (size == 0)
 		return 0;
 	return (double)plan_block_layout(plan, size, nnz, num_rows,
-				&row_bytes, &row_format, &col_bytes,
-				&col_bits) + BLOCK_ALLOC_SLACK_AVG;
+				&row_bytes, &row_format, &col_bits) +
+		BLOCK_ALLOC_SLACK_AVG;
 }
 
 static uint32 snap_forward_block(packed_matrix_t *p,
@@ -1016,8 +981,8 @@ static void plan_forward_blocks(packed_matrix_t *p, block_plan_t *plan) {
 
 	/* the forward product's blocks: whole columns until a block has
 	   block_nnz nonzeros. Every block spans all the rows. With
-	   colbits (unless col_bits=N forces a width), blocks just past a
-	   power of two may end at it instead (snap_forward_block).
+	   colbits, blocks just past a power of two may end at it instead
+	   (snap_forward_block).
 
 	   When snapping is enabled, compare the final snapped plan against
 	   the unsnapped baseline and unwind trailing snaps if rolled columns
@@ -1025,8 +990,7 @@ static void plan_forward_blocks(packed_matrix_t *p, block_plan_t *plan) {
 	   block or failed to strictly reduce total fit cost. */
 
 	uint32 start = 0;
-	uint32 use_snap = (plan->snap_frac > 0 && plan->colbits &&
-			   !plan->col_bits_force);
+	uint32 use_snap = (plan->snap_frac > 0 && plan->colbits);
 
 	if (!use_snap) {
 		while (start < p->ncols) {
@@ -1050,9 +1014,9 @@ static void plan_forward_blocks(packed_matrix_t *p, block_plan_t *plan) {
 			uint64 num;
 			uint32 end = forward_block_end(p, start, &num);
 			size_t rb;
-			uint32 rf, cb, cbits;
+			uint32 rf, cbits;
 			size_t bytes = plan_block_layout(plan, end - start,
-					num, p->nrows, &rb, &rf, &cb, &cbits);
+					num, p->nrows, &rb, &rf, &cbits);
 
 			base_bytes += bytes;
 			base_cost += bytes + BLOCK_ALLOC_SLACK_AVG;
@@ -1274,6 +1238,35 @@ static uint32 choose_streamed(block_plan_t *plan) {
 }
 
 /*-------------------------------------------------------------------*/
+static uint32 try_streamed_bytes(const block_plan_t *plan,
+			size_t *streamed_out) {
+
+	/* dry-run choose_streamed on a scratch copy so plan_matrix can
+	   compare two candidate layouts without mutating plan->streamed */
+
+	block_plan_t probe = *plan;
+	uint32 m;
+
+	*streamed_out = 0;
+	if (probe.num_blocks == 0)
+		return 0;
+
+	probe.streamed = (uint8 *)xmalloc(probe.num_blocks);
+	m = choose_streamed(&probe);
+	if (m > 0) {
+		size_t bytes = 0;
+		uint32 i;
+		for (i = 0; i < probe.num_blocks; i++) {
+			if (probe.streamed[i])
+				bytes += probe.bytes[i];
+		}
+		*streamed_out = bytes;
+	}
+	free(probe.streamed);
+	return m;
+}
+
+/*-------------------------------------------------------------------*/
 static uint32 gpu_under_wddm(gpudata_t *d) {
 
 	/* whether the card is driven by the Windows display driver model,
@@ -1335,6 +1328,8 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 						STREAM_MARGIN;
 	uint32 limited = 0;
 	uint32 snap_given = 0, snap_skipped_resident = 0;
+	uint32 snap_skipped_streamed = 0;
+	size_t base_streamed = 0, snap_streamed = 0;
 	double snap_frac = 0;
 	const char *tmp;
 
@@ -1344,9 +1339,7 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 				"ignoring tile_index=1\n");
 	plan->mode = PLACE_RESIDENT;
 	plan->max_slots = NUM_STREAM_SLOTS;
-	plan->col24 = d->col24;
 	plan->colbits = d->colbits;
-	plan->col_bits_force = d->col_bits_force;
 	plan->rowbits = use_rowbits;
 	if (plan->rowbits && (!plan->tile_index ||
 	    !(d->spmv_row_flags & SPMV_ROWS_BITS) ||
@@ -1370,17 +1363,19 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 		plan->rowbits = 0;
 	}
 
-	/* power-of-two block widths for colbits; not with col_bits=N,
-	   which fixes the width for A/B runs. By default (when colbits_snap
-	   is not given explicitly), plan without snapping first and only
-	   snap when the unsnapped matrix would stream (which also allows a
-	   borderline matrix to fit resident once snapped). */
+	/* power-of-two block widths for colbits. By default (when
+	   colbits_snap is not given explicitly), plan without snapping
+	   first and only snap when the unsnapped matrix would stream
+	   (which also allows a borderline matrix to fit resident once
+	   snapped). If both plans still stream, keep the snapped layout
+	   only when it actually reduces streamed bytes — otherwise a
+	   discrete block-packing step can leave more bytes on the host. */
 
 	snap_frac = nc2_colbits_snap(obj, &snap_given);
-	if (!(plan->colbits && !plan->col_bits_force)) {
+	if (!plan->colbits) {
 		if (snap_given)
 			logprintf(obj, "note: colbits_snap only applies with "
-					"colbits=1 and no col_bits=N; ignoring it\n");
+					"colbits=1; ignoring it\n");
 		snap_frac = 0;
 	}
 
@@ -1426,19 +1421,60 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 			snap_skipped_resident = 1;
 		}
 		else {
-			plan->num_blocks = 0;
-			plan->num_forward = 0;
-			plan->snapped = 0;
-			plan->snap_saved = 0;
-			plan->snap_frac = snap_frac;
-			plan_forward_blocks(p, plan);
-			if (!d->single_copy)
-				plan_trans_blocks(p, plan);
-			fit_cost = plan_fit_cost(plan);
+			block_plan_t snapped;
+			int use_snapped = 1;
+
+			memset(&snapped, 0, sizeof(snapped));
+			snapped.budget = plan->budget;
+			snapped.frac = plan->frac;
+			snapped.max_slots = plan->max_slots;
+			snapped.mode = plan->mode;
+			snapped.colbits = plan->colbits;
+			snapped.rowbits = plan->rowbits;
+			snapped.tile_index = plan->tile_index;
+			snapped.snap_frac = snap_frac;
+
+			plan_forward_blocks(p, &snapped);
+			for (i = plan->num_forward; i < plan->num_blocks; i++)
+				plan_add_block(&snapped, plan->start[i],
+						plan->size[i], plan->nnz[i],
+						p->ncols);
+
+			if (snapped.snapped > 0) {
+				size_t snap_fit = plan_fit_cost(&snapped);
+
+				if (!(snapped.frac == 0 && snap_fit <= avail)) {
+					size_t base_s = 0, snap_s = 0;
+					uint32 base_m = try_streamed_bytes(
+							plan, &base_s);
+					uint32 snap_m = try_streamed_bytes(
+							&snapped, &snap_s);
+
+					if (base_m > 0 && snap_m == 0) {
+						use_snapped = 0;
+						snap_skipped_streamed = 2;
+					}
+					else if (base_m > 0 && snap_s >= base_s) {
+						use_snapped = 0;
+						snap_skipped_streamed = 1;
+						base_streamed = base_s;
+						snap_streamed = snap_s;
+					}
+				}
+			}
+
+			if (use_snapped) {
+				plan_free(plan);
+				*plan = snapped;
+				fit_cost = plan_fit_cost(plan);
+			}
+			else {
+				plan_free(&snapped);
+			}
 		}
 	}
 
-	if (plan->colbits && !plan->col_bits_force && plan->num_forward > 0) {
+	if (plan->colbits && plan->num_forward > 0) {
 		uint32 last = plan->num_forward - 1;
 
 		if (plan->snap_frac > 0)
@@ -1451,6 +1487,16 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 		else if (snap_skipped_resident)
 			logprintf(obj, "colbits: matrix fits on the GPU; "
 				"skipping power-of-two block snapping\n");
+		else if (snap_skipped_streamed == 1)
+			logprintf(obj, "colbits: power-of-two block snapping "
+				"would not reduce streamed bytes (%.0f vs %.0f "
+				"MB); keeping unsnapped blocks\n",
+				(double)snap_streamed / 1048576,
+				(double)base_streamed / 1048576);
+		else if (snap_skipped_streamed == 2)
+			logprintf(obj, "colbits: snapped blocks did not fit "
+				"the streaming budget; keeping unsnapped "
+				"blocks\n");
 		else
 			logprintf(obj, "colbits: power-of-two block widths "
 				"off (colbits_snap=0)\n");
@@ -1471,50 +1517,37 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 			segscan, plan->num_blocks, SEGSCAN_MAX_ROW_MEAN,
 			plan->num_blocks - segscan);
 	}
-	if (d->colbits || d->col24 || plan->rowbits) {
+	if (d->colbits || plan->rowbits) {
 		size_t saved = 0;
 		uint32 columns = 0, rowbits = 0;
 		uint32 min_cbits = 32, max_cbits = 0;
+		char col_desc[48];
 		for (i = 0; i < plan->num_blocks; i++) {
 			uint32 nrows = i < plan->num_forward ? p->nrows : p->ncols;
 			uint32 format = plan->row_format[i] & ~SPMV_ROWS_TILE_INDEX;
-			size_t raw_bytes = block_bytes(plan->nnz[i], 4, 32,
+			size_t raw_bytes = block_bytes(plan->nnz[i], 32,
 					((size_t)nrows + 1) * sizeof(uint32),
 					plan->tile_index);
 			if (raw_bytes > plan->bytes[i])
 				saved += raw_bytes - plan->bytes[i];
-			if (d->colbits) {
-				if (plan->col_bits[i] < 32) {
-					columns++;
-					min_cbits = MIN(min_cbits, plan->col_bits[i]);
-					max_cbits = MAX(max_cbits, plan->col_bits[i]);
-				}
-			}
-			else {
-				columns += plan->col_bytes[i] == 3;
+			if (plan->col_bits[i] < 32) {
+				columns++;
+				min_cbits = MIN(min_cbits, plan->col_bits[i]);
+				max_cbits = MAX(max_cbits, plan->col_bits[i]);
 			}
 			rowbits += format == SPMV_ROWS_BITS;
 		}
-		if (d->colbits) {
-			char col_desc[48];
-			if (columns == 0)
-				snprintf(col_desc, sizeof(col_desc), "bit-packed");
-			else if (min_cbits == max_cbits)
-				snprintf(col_desc, sizeof(col_desc), "%u-bit", min_cbits);
-			else
-				snprintf(col_desc, sizeof(col_desc), "%u..%u-bit",
-					min_cbits, max_cbits);
-			logprintf(obj, "packed CSR: %u/%u blocks with %s columns, "
-				"%u/%u with compressed rows; %.1f MiB saved across all blocks\n",
-				columns, plan->num_blocks, col_desc, rowbits, plan->num_blocks,
-				(double)saved / 1048576);
-		}
-		else {
-			logprintf(obj, "packed CSR: %u/%u blocks with 24-bit columns, "
-				"%u/%u with compressed rows; %.1f MiB saved across all blocks\n",
-				columns, plan->num_blocks, rowbits, plan->num_blocks,
-				(double)saved / 1048576);
-		}
+		if (columns == 0)
+			snprintf(col_desc, sizeof(col_desc), "bit-packed");
+		else if (min_cbits == max_cbits)
+			snprintf(col_desc, sizeof(col_desc), "%u-bit", min_cbits);
+		else
+			snprintf(col_desc, sizeof(col_desc), "%u..%u-bit",
+				min_cbits, max_cbits);
+		logprintf(obj, "packed CSR: %u/%u blocks with %s columns, "
+			"%u/%u with compressed rows; %.1f MiB saved across all blocks\n",
+			columns, plan->num_blocks, col_desc, rowbits, plan->num_blocks,
+			(double)saved / 1048576);
 		if (plan->rowbits) {
 			logprintf(obj, "SpMV row bitstream: %u/%u blocks\n",
 					rowbits, plan->num_blocks);
@@ -1530,8 +1563,7 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 		size_t added = 0;
 		for (i = 0; i < plan->num_blocks; i++) {
 			added += plan->bytes[i] - block_bytes(plan->nnz[i],
-					plan->col_bytes[i], plan->col_bits[i],
-					plan->row_bytes[i], 0);
+					plan->col_bits[i], plan->row_bytes[i], 0);
 		}
 		logprintf(obj, "SpMV tile row index: %.2f MiB added across all blocks\n",
 				(double)added / 1048576);
@@ -1658,7 +1690,6 @@ static void gpu_matrix_init(packed_matrix_t *p, block_plan_t *plan) {
 
 		b->blocksize = blocksize;
 		b->start = plan->start[i];
-		b->col_bytes = plan->col_bytes[i];
 		b->col_bits = plan->col_bits[i];
 		b->row_format = plan->row_format[i];
 		b->row_bytes = plan->row_bytes[i];
@@ -1692,7 +1723,6 @@ static void gpu_matrix_init(packed_matrix_t *p, block_plan_t *plan) {
 
 		b->blocksize = plan->size[k];
 		b->start = plan->start[k];
-		b->col_bytes = plan->col_bytes[k];
 		b->col_bits = plan->col_bits[k];
 		b->row_format = plan->row_format[k];
 		b->row_bytes = plan->row_bytes[k];
@@ -1964,8 +1994,8 @@ load_spmv_engine(msieve_obj *obj, gpudata_t *d)
 	d->spmv_engine_free = spmv_engine_free;
 	d->spmv_engine_run = spmv_engine_run;
 	d->spmv_engine_run_trans = spmv_engine_run_trans;
-	d->spmv_engine_run_csr = spmv_engine_run_csr;
-	d->spmv_engine_run_trans_csr = spmv_engine_run_trans_csr;
+	d->spmv_engine_run_csr = NULL;
+	d->spmv_engine_run_trans_csr = NULL;
 	d->spmv_engine_run_bits = spmv_engine_run_bits;
 	d->spmv_engine_run_trans_bits = spmv_engine_run_trans_bits;
 	d->spmv_engine_set_kernel = spmv_engine_set_kernel;
@@ -2187,7 +2217,7 @@ static double raw_fit_ratio(msieve_obj *obj, packed_matrix_t *p,
 	   single-copy matrix (single_copy=1 alone, at its default
 	   block_nnz) over MB for sparse matrix blocks. Match plan_matrix
 	   for the same tile_index setting with single_copy=1 and
-	   col24=rowbits=host_check=0. */
+	   colbits=rowbits=host_check=0. */
 
 	block_plan_t plan;
 	uint32 floor_binds, limited;
@@ -2203,7 +2233,7 @@ static double raw_fit_ratio(msieve_obj *obj, packed_matrix_t *p,
 	d->host_check = 0;
 	p->block_nnz = default_block_nnz(p, d, 1, &l2_bytes,
 					&avg_col_weight, &floor_binds);
-	plan_forward_blocks(p, &plan);	/* plan.col24 = 0: uint32 columns */
+	plan_forward_blocks(p, &plan);	/* plan.colbits = 0: uint32 columns */
 	fit_cost = plan_fit_cost(&plan);
 	avail = sparse_room(obj, p, &free_mem, &vectors, &limited);
 	plan_free(&plan);
@@ -2230,55 +2260,23 @@ static void range_text(const la_rule_t *r, char *buf, size_t size) {
 		snprintf(buf, size, "fit ratio %.2f to %.2f", r->low, r->high);
 }
 
-static uint32 nc2_col_bits_override(msieve_obj *obj) {
-
-	/* Temporary debug/bench override: col_bits=N (1..32) forces every
-	   block whose indices fit in N bits to pack at N bits (for example
-	   col_bits=24 for direct A/B against legacy col24). 0 when unset. */
-
-	const char *s = obj->nfs_args;
-
-	while (s != NULL && (s = strstr(s, "col_bits=")) != NULL) {
-		if (s == obj->nfs_args || isspace((unsigned char)s[-1]) ||
-		    s[-1] == ',') {
-			char *endp;
-			unsigned long v;
-
-			errno = 0;
-			v = strtoul(s + 9, &endp, 10);
-			if (endp == s + 9 || errno == ERANGE ||
-			    (*endp != 0 && !isspace((unsigned char)*endp) &&
-			     *endp != ',') ||
-			    v < 1 || v > 32) {
-				logprintf(obj, "error: col_bits must be an "
-						"integer in 1..32\n");
-				exit(-1);
-			}
-			return (uint32)v;
-		}
-		s += 9;
-	}
-	return 0;
-}
-
 /*-------------------------------------------------------------------*/
 static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			gpudata_t *d, uint32 *given_out,
 			uint32 *aliased_row16_out) {
 
-	/* the storage flags (LA_*) to use. Each of single_copy, col24,
-	   colbits, rowbits and host_check can be set on the command line
-	   (=1 or =0); the others come from la_defaults.txt, written by
-	   tools/tune_la.sh for this card: the rule for this matrix's fit
-	   ratio at this VBITS. bench_la.sh passes la_defaults=0, so
-	   benchmarks run exactly the settings asked for */
+	/* the storage flags (LA_*) to use. Each of single_copy, colbits,
+	   rowbits and host_check can be set on the command line (=1 or =0);
+	   the others come from la_defaults.txt, written by tools/tune_la.sh
+	   for this card: the rule for this matrix's fit ratio at this
+	   VBITS. bench_la.sh passes la_defaults=0, so benchmarks run
+	   exactly the settings asked for */
 
 	static const struct {
 		const char *name;
 		uint32 flag;
 	} opts[] = {
 		{ "single_copy", LA_SINGLE_COPY },
-		{ "col24", LA_COL24 },
 		{ "colbits", LA_COLBITS },
 		{ "rowbits", LA_ROWBITS },
 		{ "host_check", LA_HOST_CHECK },
@@ -2299,6 +2297,13 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			if (v)
 				on |= opts[i].flag;
 		}
+	}
+	/* Quiet compatibility alias: col24=1 -> colbits=1 when colbits was
+	   not set explicitly; col24=0 is ignored so it never disables a
+	   tuned colbits=1 from la_defaults.txt */
+	if (!(given & LA_COLBITS) && nc2_flag(obj, "col24") == 1) {
+		given |= LA_COLBITS;
+		on |= LA_COLBITS;
 	}
 	/* Backward-compatibility alias: row16=1 -> rowbits=1 only when
 	   rowbits was not set explicitly; row16=0 is ignored so it never
@@ -2366,14 +2371,14 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			if (t->rules[k].other[0])
 				logprintf(obj, "la_defaults: not applying "
 					"\"%s\" from that rule: only single_copy, "
-					"col24, colbits, rowbits and host_check are\n",
+					"colbits, rowbits and host_check are\n",
 					t->rules[k].other);
 		}
 		else {
 			/* Preserve the fallback for sizes outside the measured rules. */
 			char nofit[80] = "";
 
-			tuned = LA_SINGLE_COPY | LA_COL24 | LA_ROWBITS | LA_HOST_CHECK;
+			tuned = LA_SINGLE_COPY | LA_COLBITS | LA_ROWBITS | LA_HOST_CHECK;
 			la_flags_text(tuned, text, sizeof(text));
 			if (t->nofit > 0)
 				snprintf(nofit, sizeof(nofit), " (nothing fit on "
@@ -2393,12 +2398,6 @@ static uint32 choose_storage(msieve_obj *obj, packed_matrix_t *p,
 			logprintf(obj, "la_defaults: as given on the command "
 					"line: %s\n", text);
 		}
-		/* Explicit colbits=1 or col24=1 on the command line selects the
-		   column format, overriding any tuned column flag from the rule. */
-		if ((given & LA_COLBITS) && (on & LA_COLBITS))
-			tuned &= ~LA_COL24;
-		if ((given & LA_COL24) && (on & LA_COL24) && !(on & LA_COLBITS))
-			tuned &= ~LA_COLBITS;
 		on |= tuned & ~given;
 		if (t->recommended_vbits > 0 && t->recommended_vbits != VBITS)
 			logprintf(obj, "la_defaults: the tune recommends "
@@ -2422,7 +2421,7 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	CUresult status;
 	block_plan_t plan;
 	uint32 floor_binds = 0;
-	uint32 given, on, cli_colbits_given, aliased_row16 = 0, forced_col_bits;
+	uint32 given, on, aliased_row16 = 0;
 	int l2_bytes = 0;
 	double avg_col_weight = 0;
 
@@ -2518,34 +2517,11 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	CUDA_TRY(cuMemAlloc(&d->gpu_scratch, VBITS * sizeof(v_t)))
 
 	/* the storage options: single_copy (only A on the card, not A^T),
-	   col24, colbits, rowbits and host_check, as given on the command
-	   line (=1 or =0), the rest from the settings tuned for this card
-	   and matrix (la_defaults.txt), else off */
+	   colbits, rowbits and host_check, as given on the command line
+	   (=1 or =0), the rest from the settings tuned for this card and
+	   matrix (la_defaults.txt), else off */
 
-	forced_col_bits = nc2_col_bits_override(obj);
 	on = choose_storage(obj, p, d, &given, &aliased_row16);
-	cli_colbits_given = given & LA_COLBITS;
-	if (forced_col_bits > 0) {
-		if (forced_col_bits < 32 &&
-		    cli_colbits_given && !(on & LA_COLBITS)) {
-			logprintf(obj, "error: col_bits=%u conflicts with colbits=0\n",
-					forced_col_bits);
-			exit(-1);
-		}
-		if (forced_col_bits == 32) {
-			on &= ~(LA_COLBITS | LA_COL24);
-			given |= LA_COLBITS | LA_COL24;
-			logprintf(obj, "forcing raw 32-bit column indices (col_bits=32)\n");
-		}
-		else {
-			on |= LA_COLBITS;
-			on &= ~LA_COL24;
-			given |= LA_COLBITS;
-			d->col_bits_force = forced_col_bits;
-			logprintf(obj, "forcing packed column indices to %u bits "
-					"where block width permits\n", forced_col_bits);
-		}
-	}
 
 	if ((on & LA_SINGLE_COPY) && d->spmv_engine_run_trans == NULL) {
 		if (given & LA_SINGLE_COPY) {
@@ -2565,14 +2541,9 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 		    ((on & LA_SINGLE_COPY) && !single_ok &&
 		     (given & LA_SINGLE_COPY) && bits_given)) {
 			if (bits_given) {
-				if (forced_col_bits > 0 && !cli_colbits_given)
-					logprintf(obj, "error: SpMV engine does not "
-						"support colbits; rebuild it or omit "
-						"col_bits=%u\n", forced_col_bits);
-				else
-					logprintf(obj, "error: SpMV engine does not "
-						"support colbits; rebuild it or omit "
-						"colbits=1\n");
+				logprintf(obj, "error: SpMV engine does not "
+					"support colbits; rebuild it or omit "
+					"colbits=1\n");
 				exit(-1);
 			}
 			logprintf(obj, "la_defaults: the SpMV engine has no colbits "
@@ -2592,49 +2563,6 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 			}
 		}
 	}
-	/* Settle colbits vs. col24 only after checking whether the loaded
-	   SpMV engine supports colbits, so a la_defaults rule carrying both
-	   still falls back to col24 on an older engine without colbits. */
-	if ((on & LA_COLBITS) && (on & LA_COL24)) {
-		if (cli_colbits_given && (given & LA_COL24))
-			logprintf(obj, "note: both colbits=1 and col24=1 given; "
-					"using colbits=1\n");
-		on &= ~LA_COL24;
-	}
-	if (on & LA_COL24) {
-
-		/* an older SpMV library may lack packed CSR, or only its
-		   single-copy transpose: drop what la_defaults chose, and
-		   stop only when the flags given cannot work together */
-
-		uint32 packed_given = given & on & LA_COL24;
-		uint32 single_ok = d->spmv_engine_run_trans_csr != NULL;
-
-		if (d->spmv_engine_run_csr == NULL ||
-		    ((on & LA_SINGLE_COPY) && !single_ok &&
-		     (given & LA_SINGLE_COPY) && packed_given)) {
-			if (packed_given) {
-				printf("error: SpMV engine does not support packed CSR; rebuild it "
-					"or omit col24=1\n");
-				exit(-1);
-			}
-			logprintf(obj, "la_defaults: the SpMV engine cannot pack "
-					"CSR; not using col24\n");
-			on &= ~LA_COL24;
-		}
-		else if ((on & LA_SINGLE_COPY) && !single_ok) {
-			if (packed_given) {
-				logprintf(obj, "la_defaults: the SpMV engine cannot "
-					"pack a single copy; using two copies\n");
-				on &= ~LA_SINGLE_COPY;
-			}
-			else {
-				logprintf(obj, "la_defaults: the SpMV engine cannot "
-					"pack a single copy; not using col24\n");
-				on &= ~LA_COL24;
-			}
-		}
-	}
 	d->host_check = (on & LA_HOST_CHECK) != 0;
 	if (d->host_check)
 		logprintf(obj, "keeping the Lanczos check vector in host memory\n");
@@ -2642,10 +2570,7 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	if (d->single_copy)
 		logprintf(obj, "storing a single copy of the matrix "
 				"(no transpose) on the GPU\n");
-	d->col24 = (on & LA_COL24) != 0;
 	d->colbits = (on & LA_COLBITS) != 0;
-	if (!d->colbits)
-		d->col_bits_force = 0;
 
 	/* Set preferred nonzeros per matrix block. The default sizes the
 	   active input-vector window of each column-slice SpMV block to
@@ -2834,12 +2759,7 @@ static void run_spmv_block(gpudata_t *d, block_row_t *blk,
 	spmv_data.vector_out = vector_out;
 
 	LANCZOS_NVTX_PUSH(label, LANCZOS_NVTX_COLOR_SPMV_RUN);
-	if (blk->col_bytes == 3) {
-		spmv_engine_run_csr_func run = scatter ?
-			d->spmv_engine_run_trans_csr : d->spmv_engine_run_csr;
-		run(d->spmv_engine, &spmv_data, 3, blk->row_format);
-	}
-	else if (blk->col_bits < 32) {
+	if (blk->col_bits < 32) {
 		spmv_engine_run_bits_func run = scatter ?
 			d->spmv_engine_run_trans_bits : d->spmv_engine_run_bits;
 		run(d->spmv_engine, &spmv_data, blk->col_bits, blk->row_format);

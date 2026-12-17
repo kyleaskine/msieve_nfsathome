@@ -7,7 +7,7 @@
       Print "NAME<TAB>ARGS" for the next follow-up run at this size and
       VBITS, or nothing. Try rowbits on the fastest streamed baseline, then
       try host_check on the faster of the two. If nothing fits, try LEAN
-      (falling back to single_copy=1 col24=1 host_check=1 if rowbits was skipped).
+      (falling back to single_copy=1 colbits=1 host_check=1 if rowbits was skipped).
   tune_report.py repeats DIR SIZE PCT [FIRST]
       Print "VBITS<TAB>NAME<TAB>ARGS" for each run at SIZE to repeat: every
       setting run once that is within PCT% of the fastest, overall or at its
@@ -40,7 +40,7 @@ tuned sizes at which no setting fit on the card (nofit). Sizes that failed
 for other reasons, such as host RAM, are listed as failed and do not end
 a rule. msieve -nc2 reads the file from next to its executable, or from
 la_defaults=FILE (common/lanczos/gpu/la_defaults.c): it computes the fit
-ratio from its own plan and applies the rule's single_copy, col24, colbits,
+ratio from its own plan and applies the rule's single_copy, colbits,
 rowbits and host_check to the settings omitted on the command line.
 """
 
@@ -54,18 +54,21 @@ TIE_PCT = 1.0       # about the run-to-run spread on an idle card
 CLOSE_PCT = 3.0     # the tune's default rerun margin, for report notes
 BUILTIN_SETTINGS = {   # tune_la.sh's defaults, for tunes without args
     "single": "single_copy=1",
-    "single-col24": "single_copy=1 col24=1",
+    "single-colbits": "single_copy=1 colbits=1",
     "two": "",
+    "two-colbits": "colbits=1",
+    # backward-compat names for older pre-args-column results.tsv files
+    "single-col24": "single_copy=1 col24=1",
     "two-col24": "col24=1",
 }
 RAW_SINGLE = frozenset(["single_copy=1"])
-LEAN = "single_copy=1 col24=1 rowbits=1 host_check=1"
-LEAN_NO_ROWBITS = "single_copy=1 col24=1 host_check=1"
+LEAN = "single_copy=1 colbits=1 rowbits=1 host_check=1"
+LEAN_NO_ROWBITS = "single_copy=1 colbits=1 host_check=1"
 # the storage flags msieve also takes as =0: the same as leaving them out
-# here (the tune passes la_defaults=0 through bench_la.sh); row16=0 kept for
-# backward-compat parsing of older results.tsv files
-FLAG_NAMES = ("single_copy", "col24", "colbits", "rowbits", "host_check")
-OFF_FLAGS = frozenset(n + "=0" for n in FLAG_NAMES) | {"row16=0"}
+# here (the tune passes la_defaults=0 through bench_la.sh); col24=0 and
+# row16=0 kept for backward-compat parsing of older results.tsv files
+FLAG_NAMES = ("single_copy", "colbits", "rowbits", "host_check")
+OFF_FLAGS = frozenset(n + "=0" for n in FLAG_NAMES) | {"col24=0", "row16=0"}
 # removed formats: historical runs are listed in report.txt, never chosen
 REMOVED_FLAGS = frozenset(["row16=1"])
 GPU_MEMORY = re.compile(r"GPU memory: \d+ MB free, \d+ MB for vectors, "
@@ -346,12 +349,12 @@ class Tune:
         if not ok and "NOFIT" in statuses:
             lean_flags = frozenset(LEAN.split())
             if not tried(lean_flags):
-                return self.unique_name("single-col24-rowbits-hc", lean_flags), LEAN
+                return self.unique_name("single-colbits-rowbits-hc", lean_flags), LEAN
             lean_statuses = {c.status for c in configs if c.args == lean_flags}
             if lean_statuses == {"SKIP"}:
                 fallback_flags = frozenset(LEAN_NO_ROWBITS.split())
                 if not tried(fallback_flags):
-                    return (self.unique_name("single-col24-hc", fallback_flags),
+                    return (self.unique_name("single-colbits-hc", fallback_flags),
                             LEAN_NO_ROWBITS)
         bases = [c for c in ok if (c.streamed or 0) > 0 and
                  c.args.isdisjoint({"rowbits=1", "host_check=1"})]
@@ -611,7 +614,7 @@ def write_defaults(tune, choice, wins):
         "# tools/tune_la.sh installs it next to ./msieve in its source tree (build",
         "# that with recommended_vbits); elsewhere, copy it next to the msieve",
         "# executable or pass -nc2 la_defaults=FILE. msieve then computes the fit ratio and",
-        "# applies the matching rule's single_copy, col24, colbits, rowbits and host_check",
+        "# applies the matching rule's single_copy, colbits, rowbits and host_check",
         "# to those not given on the command line (=1 or =0); la_defaults=0",
         "# turns this off. Only rules for msieve's VBITS on the same GPU apply.",
         "#",

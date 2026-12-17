@@ -15,7 +15,7 @@
 #             (default: the profile's 103.6, about TD 110; TD 70/90/130
 #             give about 68/86/122). Default "7 14 25 35 45"
 #   -v LIST   VBITS values (default "128 256")
-#   -c LIST   settings (default "single single-col24 two two-col24")
+#   -c LIST   settings (default "single single-colbits two two-colbits")
 #   -A N=ARGS add setting N with -nc2 arguments ARGS (repeatable)
 #   -T SECS   measurement window per run (default 90)
 #   -W SECS   warmup per run (default 30)
@@ -40,8 +40,8 @@
 # Follow-ups: at each size and VBITS where a setting streamed, the fastest
 # eligible baseline is run again with rowbits=1, then the faster of the two
 # with host_check=1. When nothing fits, try
-# single_copy=1 col24=1 rowbits=1 host_check=1 (falling back to
-# single_copy=1 col24=1 host_check=1 if rowbits was skipped).
+# single_copy=1 colbits=1 rowbits=1 host_check=1 (falling back to
+# single_copy=1 colbits=1 host_check=1 if rowbits was skipped).
 #
 # Sizes that need more RAM or disk than is available are skipped, and a
 # run whose matrix cannot fit on the card even when streamed is stopped and
@@ -77,7 +77,7 @@
 
 sizes="7 14 25 35 45"
 vbits="128 256"
-configs="single single-col24 two two-col24"
+configs="single single-colbits two two-colbits"
 window=90
 warmup=30
 gpu=0
@@ -92,9 +92,9 @@ report_only=""
 install_dir=""
 declare -A SETTING=(
     [single]="single_copy=1"
-    [single-col24]="single_copy=1 col24=1"
+    [single-colbits]="single_copy=1 colbits=1"
     [two]=""
-    [two-col24]="col24=1"
+    [two-colbits]="colbits=1"
 )
 
 while getopts "s:v:c:A:T:W:g:t:o:B:km:Pr:L:h" opt; do
@@ -467,8 +467,14 @@ run_setting() {
         log "  the kernel killed $(( oom1 - oom0 )) process(es) for lack of memory during this run"
         [ "$st" = FAIL ] && st=NORAM
     fi
-    # A prebuilt binary (-B) may silently ignore rowbits. Only credit it
-    # with a rowbits measurement when at least one block used the format.
+    # A prebuilt binary (-B) may silently ignore colbits or rowbits. Only
+    # credit it with a measurement when at least one block used the format.
+    if [[ $st == OK && " ${SETTING[$c]} " == *" colbits=1 "* ]] &&
+       ! grep -Eq 'packed CSR: [1-9][0-9]*/[0-9]+ blocks with [0-9]+(\.\.[0-9]+)?-bit columns' \
+            "$out/job/$run/msieve.log"; then
+        log "  skipping colbits measurement: no block reported using it"
+        st=SKIP
+    fi
     if [[ $st == OK && " ${SETTING[$c]} " == *" rowbits=1 "* ]] &&
        ! grep -Eq 'SpMV row bitstream: [1-9][0-9]*/' "$out/job/$run/msieve.log"; then
         log "  skipping rowbits measurement: no block reported using it"

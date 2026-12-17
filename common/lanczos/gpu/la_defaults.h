@@ -19,11 +19,10 @@ extern "C" {
 #include <stddef.h>
 
 #define LA_SINGLE_COPY 1u
-#define LA_COL24 2u
 #define LA_HOST_CHECK 8u
 #define LA_ROWBITS 16u
 #define LA_COLBITS 32u
-#define LA_ALL_FLAGS (LA_SINGLE_COPY | LA_COL24 | LA_HOST_CHECK | LA_ROWBITS | LA_COLBITS)
+#define LA_ALL_FLAGS (LA_SINGLE_COPY | LA_COLBITS | LA_ROWBITS | LA_HOST_CHECK)
 
 #define LA_DEFAULTS_FILE "la_defaults.txt"
 #define LA_DEFAULTS_MAX_RULES 64
@@ -60,11 +59,11 @@ int la_defaults_read(la_defaults_t *t, const char *path,
    tune found that nothing fit there) */
 int la_defaults_pick(const la_defaults_t *t, double fit_ratio);
 
-/* The flags in an argument list such as "single_copy=1 col24=1"
+/* The flags in an argument list such as "single_copy=1 colbits=1"
    (NAME=0 clears one); anything else goes to other (space separated) */
 unsigned la_flags_from_args(const char *args, char *other, size_t other_size);
 
-/* "single_copy=1 col24=1 ..." for these flags, "(msieve defaults: two
+/* "single_copy=1 colbits=1 ..." for these flags, "(msieve defaults: two
    copies)" for none */
 void la_flags_text(unsigned flags, char *buf, size_t size);
 
