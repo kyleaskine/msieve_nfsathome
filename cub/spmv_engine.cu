@@ -177,16 +177,22 @@ __global__ void csr_spmv_xor_warpmerge_kernel(const uint32_t* __restrict__ rowpt
 }
 
 // Same product as csr_spmv_xor_warpmerge_kernel, built for short rows.
-// Lanes are grouped VWORDS at a time (as in the scatter kernel below) and
-// each group loads x[col] for one nonzero per step, so a warp consumes
-// WARP_SIZE / VWORDS nonzeros per step with full 32-byte gathers regardless
-// of row length. Groups holding the same row are combined with a segmented
-// XOR scan over the groups; the last run of each step carries into the next
-// step, and every other completed run is XORed into y[row]. This replaces
-// the full-warp reduction per row segment, which wastes most of the warp
-// when column-slice blocks leave only a few nonzeros per row.
+// At VBITS>=128 (even VWORDS), each lane loads a 128-bit ulonglong2 (two
+// 64-bit words) from x[col], so a group is VWORDS/2 lanes (1 lane/nnz at
+// VBITS=128, 2 lanes/nnz at VBITS=256): twice as many nonzeros per warp step
+// and half the row-cursor / column-unpack work compared to 64-bit lanes.
+// At VBITS=64 (VWORDS=1), each lane already handles one nonzero (64-bit load).
+// Groups holding the same row are combined with a segmented XOR scan over the
+// groups; the last run of each step carries into the next step, and every
+// other completed run is XORed into y[row].
 #ifndef SEGSCAN_UNROLL
+#if (VWORDS == 2)
+#define SEGSCAN_UNROLL 1
+#elif (VWORDS >= 4) && ((VWORDS & 1) == 0)
+#define SEGSCAN_UNROLL 2
+#else
 #define SEGSCAN_UNROLL 4
+#endif
 #endif
 
 template<int TWarpItems, int COL_FMT, int ROW_FORMAT, bool INDEXED>
@@ -199,6 +205,98 @@ __global__ void csr_spmv_xor_segscan_kernel(const uint32_t* __restrict__ rowptr,
                                           uint32_t total_nnz,
                                           uint32_t col_bits,
                                           uint32_t col_mask) {
+#if (VWORDS >= 2) && ((VWORDS & 1) == 0)
+    static_assert(sizeof(v_t) == VWORDS * sizeof(unsigned long long),
+                  "v_t must be tightly packed 64-bit words");
+    const int VEC_LANES = VWORDS / 2;
+    const int GROUPS = WARP_SIZE / VEC_LANES;
+
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int warp_in_block = threadIdx.x / WARP_SIZE;
+    const int warps_per_cta = blockDim.x / WARP_SIZE;
+    const int warp_global = blockIdx.x * warps_per_cta + warp_in_block;
+    const int sub = lane % VEC_LANES;
+    const int group = lane / VEC_LANES;
+
+    uint32_t seg_begin = (uint32_t)((uint64_t)warp_global * (uint64_t)TWarpItems);
+    if (seg_begin >= total_nnz) return;
+    uint32_t seg_end = min(seg_begin + (uint32_t)TWarpItems, total_nnz);
+
+    const int first = csr_start_row<TWarpItems, ROW_FORMAT, INDEXED>(rowptr, tile_rows, num_rows, seg_begin);
+    spmv_tile_row_cursor<ROW_FORMAT> rows(rowptr, first, seg_begin);
+
+    int carry_row = -1;
+    unsigned long long carry0 = 0, carry1 = 0;
+
+    for (uint32_t pass = seg_begin; pass < seg_end; pass += GROUPS * SEGSCAN_UNROLL) {
+        int rr[SEGSCAN_UNROLL];
+        ulonglong2 vv[SEGSCAN_UNROLL];
+
+        #pragma unroll
+        for (int u = 0; u < SEGSCAN_UNROLL; u++) {
+            const uint32_t j = pass + u * GROUPS + group;
+            rr[u] = -1;
+            vv[u] = make_ulonglong2(0, 0);
+            if (group < GROUPS && j < seg_end) {
+                rr[u] = rows.at(j);
+                const uint32_t c = csr_col<COL_FMT>(colidx, j, col_bits, col_mask);
+                const ulonglong2 *xp = reinterpret_cast<const ulonglong2*>(&x[c]);
+                vv[u] = xp[sub];
+            }
+        }
+
+        #pragma unroll
+        for (int u = 0; u < SEGSCAN_UNROLL; u++) {
+            const uint32_t base = pass + u * GROUPS;
+            if (base >= seg_end)
+                break;
+            const bool valid = rr[u] >= 0;
+            const int last = (int)min((uint32_t)(GROUPS - 1), seg_end - 1 - base);
+            const int r = rr[u];
+            unsigned long long v0 = vv[u].x;
+            unsigned long long v1 = vv[u].y;
+
+            // fold in the run carried from the previous step, or flush
+            // it if this step starts a new row
+            const int r0 = __shfl_sync(0xFFFFFFFFu, r, 0);
+            if (carry_row >= 0) {
+                if (carry_row == r0) {
+                    if (group == 0) { v0 ^= carry0; v1 ^= carry1; }
+                } else if (group == 0) {
+                    atomicXor(&y[carry_row].w[2 * sub], carry0);
+                    atomicXor(&y[carry_row].w[2 * sub + 1], carry1);
+                }
+            }
+
+            // segmented inclusive XOR scan across groups; rows are
+            // nondecreasing, so equal rows are contiguous
+            #pragma unroll
+            for (int d = 1; d < GROUPS; d <<= 1) {
+                unsigned long long s0 = __shfl_up_sync(0xFFFFFFFFu, v0, d * VEC_LANES);
+                unsigned long long s1 = __shfl_up_sync(0xFFFFFFFFu, v1, d * VEC_LANES);
+                int rs = __shfl_up_sync(0xFFFFFFFFu, r, d * VEC_LANES);
+                if (group >= d && rs == r) { v0 ^= s0; v1 ^= s1; }
+            }
+
+            // emit every run that ends inside this step except the last one
+            const int rn = __shfl_down_sync(0xFFFFFFFFu, r, VEC_LANES);
+            if (valid && group < last && rn != r) {
+                atomicXor(&y[r].w[2 * sub], v0);
+                atomicXor(&y[r].w[2 * sub + 1], v1);
+            }
+
+            // the last run may continue into the next step
+            carry_row = __shfl_sync(0xFFFFFFFFu, r, last * VEC_LANES);
+            carry0 = __shfl_sync(0xFFFFFFFFu, v0, last * VEC_LANES + sub);
+            carry1 = __shfl_sync(0xFFFFFFFFu, v1, last * VEC_LANES + sub);
+        }
+    }
+
+    if (group == 0 && carry_row >= 0) {
+        atomicXor(&y[carry_row].w[2 * sub], carry0);
+        atomicXor(&y[carry_row].w[2 * sub + 1], carry1);
+    }
+#else
     const int GROUPS = WARP_SIZE / VWORDS;
 
     const int lane = threadIdx.x & (WARP_SIZE - 1);
@@ -279,6 +377,7 @@ __global__ void csr_spmv_xor_segscan_kernel(const uint32_t* __restrict__ rowptr,
 
     if (group == 0 && carry_row >= 0)
         atomicXor(&y[carry_row].w[word], carry);
+#endif
 }
 
 // Transpose multiply y = A^T * x using the same (non-transposed) CSR block,
@@ -549,6 +648,13 @@ static void spmv_run_common(void* e, spmv_data_t* spmv_data, bool trans,
     else
         kernel = (uint64_t)total_nnz < (uint64_t)SEGSCAN_MAX_ROW_MEAN * num_rows ?
                  K_SEGSCAN : K_WARPMERGE;
+
+#if (VWORDS >= 2) && ((VWORDS & 1) == 0)
+    if (kernel == K_SEGSCAN && (spmv_data->vector_in & 15u) != 0) {
+        fprintf(stderr, "SpMV segscan requires 16-byte aligned vector_in\n");
+        exit(-1);
+    }
+#endif
 
     if (blocks > 0) {
         switch (eng->warp_items) {

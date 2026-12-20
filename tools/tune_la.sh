@@ -37,9 +37,12 @@
 #   -L DIR    install la_defaults.txt in DIR, next to the msieve built
 #             there (default: this source tree; "none" to skip)
 #
-# Follow-ups: at each size and VBITS where a setting streamed, the fastest
-# eligible baseline is run again with rowbits=1, then the faster of the two
-# with host_check=1. When nothing fits, try
+# Follow-ups: at each size and VBITS, the fastest eligible baseline (resident
+# or streamed) is run again with rowbits=1; if the faster of the two still
+# streams, it is run again with host_check=1. When a resident baseline wins,
+# the fastest eligible baseline in the other copy mode (single_copy=1 vs. two
+# copies) also gets the rowbits=1 (and, if still streaming, host_check=1)
+# follow-up. When nothing fits, try
 # single_copy=1 colbits=1 rowbits=1 host_check=1 (falling back to
 # single_copy=1 colbits=1 host_check=1 if rowbits was skipped).
 #
@@ -534,7 +537,8 @@ for spec in $sizes; do
         for c in $configs; do
             run_setting "$label" "$ncols" "$weight" "$v" "$c"
         done
-        # Try rowbits on the fastest streamed baseline before trying host_check.
+        # Try rowbits on the fastest baseline, then host_check if the best
+        # layout still streams.
         [ "$followups" = 1 ] || continue
         for step in 1 2 3; do
             f=$(python3 -I "$report_py" followup "$out" "$label" "$v" "$first_row") || break

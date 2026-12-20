@@ -356,24 +356,45 @@ class Tune:
                 if not tried(fallback_flags):
                     return (self.unique_name("single-colbits-hc", fallback_flags),
                             LEAN_NO_ROWBITS)
-        bases = [c for c in ok if (c.streamed or 0) > 0 and
-                 c.args.isdisjoint({"rowbits=1", "host_check=1"})]
+        def next_for(base):
+            layouts = {base.args}
+            if "tile_index=0" not in base.args:
+                args = base.args | {"rowbits=1"}
+                if not tried(args):
+                    return (self.unique_name(base.setting + "-rowbits", args),
+                            with_flag(base.args_str, "rowbits"))
+                layouts.add(args)
+            top = max((c for c in ok if c.args in layouts), key=lambda c: c.mean)
+            if (top.streamed or 0) > 0:
+                check = top.args | {"host_check=1"}
+                if not tried(check):
+                    return (self.unique_name(top.setting + "-hc", check),
+                            with_flag(top.args_str, "host_check"))
+            return None
+
+        # Try rowbits=1 on the fastest eligible baseline (resident or streamed):
+        # row bitstreams cut GPU DRAM reads even when the matrix fits on the
+        # card, and shrink streamed blocks further when it does not. Only try
+        # host_check=1 when the best layout still streams.
+        bases = [c for c in ok if c.args.isdisjoint({"rowbits=1", "host_check=1"})]
         if not bases:
             return None
         base = max(bases, key=lambda c: c.mean)
-        layouts = {base.args}
-        if "tile_index=0" not in base.args:
-            args = base.args | {"rowbits=1"}
-            if not tried(args):
-                return (self.unique_name(base.setting + "-rowbits", args),
-                        with_flag(base.args_str, "rowbits"))
-            layouts.add(args)
-        top = max((c for c in ok if c.args in layouts), key=lambda c: c.mean)
-        check = top.args | {"host_check=1"}
-        if tried(check):
-            return None
-        return (self.unique_name(top.setting + "-hc", check),
-                with_flag(top.args_str, "host_check"))
+        step = next_for(base)
+        if step is not None:
+            return step
+        # When a resident baseline wins, also try rowbits (and host_check if it
+        # still streams) on the fastest baseline in the other copy mode (e.g.
+        # two copies when single copy fits), whether or not that setting
+        # streamed — otherwise a slower streamed setting in the other mode
+        # would be chosen over a faster resident one, and rowbits can bring
+        # two copies onto the card where it may win on small-L2 GPUs.
+        if not (base.streamed or 0) > 0:
+            base_sc = "single_copy=1" in base.args
+            other = [c for c in bases if ("single_copy=1" in c.args) != base_sc]
+            if other:
+                return next_for(max(other, key=lambda c: c.mean))
+        return None
 
     def repeats(self, size, pct):
         groups = [self.ok(size)] + [self.ok(size, v) for v in self.vbits]

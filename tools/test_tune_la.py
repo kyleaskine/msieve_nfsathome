@@ -57,6 +57,12 @@ class Decisions(unittest.TestCase):
                     row("25M", 128, "two-colbits", 350, "colbits=1", streamed=2000),
                     row("7M", 128, "single", 900, "single_copy=1")]
             d = tune_dir(tmp, rows)
+            # Resident baselines still try rowbits (lower DRAM reads), but never
+            # host_check once the best layout fits on the card.
+            self.assertEqual(tune_report.Tune(d).followup("7M", "128"),
+                             ("single-rowbits", "single_copy=1 rowbits=1"))
+            rows.append(row("7M", 128, "single-rowbits", 950, "single_copy=1 rowbits=1"))
+            d = tune_dir(tmp, rows)
             self.assertIsNone(tune_report.Tune(d).followup("7M", "128"))
             self.assertEqual(tune_report.Tune(d).followup("25M", "128"),
                              ("single-colbits-rowbits", "single_copy=1 colbits=1 rowbits=1"))
@@ -70,6 +76,67 @@ class Decisions(unittest.TestCase):
                             "single_copy=1 colbits=1 host_check=1", streamed=900))
             d = tune_dir(tmp, rows)
             self.assertIsNone(tune_report.Tune(d).followup("25M", "128"))
+
+    def test_followup_skips_host_check_when_resident_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Borderline matrix: raw streams, colbits fits resident and is faster.
+            # Follow-up tests rowbits on top of colbits (not the slower streamed
+            # raw baseline), and skips host_check because the winner fits.
+            rows = [row("22M", 128, "single", 480, "single_copy=1", streamed=3500),
+                    row("22M", 128, "single-colbits", 675, "single_copy=1 colbits=1", streamed=0)]
+            self.assertEqual(tune_report.Tune(tune_dir(tmp, rows)).followup("22M", "128"),
+                             ("single-colbits-rowbits", "single_copy=1 colbits=1 rowbits=1"))
+            rows.append(row("22M", 128, "single-colbits-rowbits", 750,
+                            "single_copy=1 colbits=1 rowbits=1", streamed=0))
+            self.assertIsNone(tune_report.Tune(tune_dir(tmp, rows)).followup("22M", "128"))
+            # Streamed baseline where rowbits eliminates streaming and wins:
+            # host_check is skipped since the winning layout is now resident.
+            rows = [row("25M", 128, "single-colbits", 400, "single_copy=1 colbits=1", streamed=500),
+                    row("25M", 128, "single-colbits-rowbits", 520,
+                        "single_copy=1 colbits=1 rowbits=1", streamed=0)]
+            self.assertIsNone(tune_report.Tune(tune_dir(tmp, rows)).followup("25M", "128"))
+
+    def test_followup_tries_other_copy_mode_when_resident_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Single copy fits resident and beats streamed two copies, but
+            # rowbits (and host_check if still streaming) may bring two copies
+            # onto the card where it can win on small-L2 GPUs.
+            rows = [row("14M", 128, "single-colbits", 600, "single_copy=1 colbits=1", streamed=0),
+                    row("14M", 128, "two", 300, "", streamed=2000),
+                    row("14M", 128, "two-colbits", 400, "colbits=1", streamed=800)]
+            self.assertEqual(tune_report.Tune(tune_dir(tmp, rows)).followup("14M", "128"),
+                             ("single-colbits-rowbits", "single_copy=1 colbits=1 rowbits=1"))
+            rows.append(row("14M", 128, "single-colbits-rowbits", 650,
+                            "single_copy=1 colbits=1 rowbits=1", streamed=0))
+            self.assertEqual(tune_report.Tune(tune_dir(tmp, rows)).followup("14M", "128"),
+                             ("two-colbits-rowbits", "colbits=1 rowbits=1"))
+            # If two-colbits-rowbits still streams, follow up with host_check.
+            still = rows + [row("14M", 128, "two-colbits-rowbits", 500,
+                                "colbits=1 rowbits=1", streamed=200)]
+            self.assertEqual(tune_report.Tune(tune_dir(tmp, still)).followup("14M", "128"),
+                             ("two-colbits-rowbits-hc", "colbits=1 rowbits=1 host_check=1"))
+            still.append(row("14M", 128, "two-colbits-rowbits-hc", 680,
+                             "colbits=1 rowbits=1 host_check=1", streamed=0))
+            self.assertIsNone(tune_report.Tune(tune_dir(tmp, still)).followup("14M", "128"))
+            # If two-colbits-rowbits already fits resident, skip host_check.
+            fits = rows + [row("14M", 128, "two-colbits-rowbits", 700,
+                               "colbits=1 rowbits=1", streamed=0)]
+            self.assertIsNone(tune_report.Tune(tune_dir(tmp, fits)).followup("14M", "128"))
+            # When the other copy mode's fastest setting already fits resident
+            # (while a slower raw setting streams), rowbits goes to the faster
+            # resident setting (two-colbits), not the slower streamed raw two.
+            res_other = [
+                row("14M", 128, "single-colbits", 600, "single_copy=1 colbits=1", streamed=0),
+                row("14M", 128, "single-colbits-rowbits", 650,
+                    "single_copy=1 colbits=1 rowbits=1", streamed=0),
+                row("14M", 128, "two-colbits", 450, "colbits=1", streamed=0),
+                row("14M", 128, "two", 300, "", streamed=2000),
+            ]
+            self.assertEqual(tune_report.Tune(tune_dir(tmp, res_other)).followup("14M", "128"),
+                             ("two-colbits-rowbits", "colbits=1 rowbits=1"))
+            res_other.append(row("14M", 128, "two-colbits-rowbits", 500,
+                                 "colbits=1 rowbits=1", streamed=0))
+            self.assertIsNone(tune_report.Tune(tune_dir(tmp, res_other)).followup("14M", "128"))
 
     def test_followup_when_nothing_fit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -543,7 +610,14 @@ class Integration(unittest.TestCase):
                     (out / "results.tsv").read_text().splitlines()[1:]]
             runs = [(r[0], r[4]) for r in rows]
             self.assertTrue(all(r[5] == "OK" for r in rows), result.stdout[-3000:])
-            self.assertEqual(sorted(runs), sorted([
+            # 0.02M is resident: rowbits follow-up runs on whichever of the two
+            # equal baselines measured slightly higher, and host_check does not.
+            res_rb = [r for r in runs if r[0] == "0.02M" and r[1].endswith("-rowbits")]
+            self.assertEqual(len(res_rb), 1, runs)
+            self.assertIn(res_rb[0][1], ("single-rowbits", "single-colbits-rowbits"))
+            self.assertFalse(any(r[0] == "0.02M" and r[1].endswith("-hc") for r in runs), runs)
+            other_runs = [r for r in runs if r != res_rb[0]]
+            self.assertEqual(sorted(other_runs), sorted([
                 ("0.02M", "single"), ("0.02M", "single-colbits"),
                 ("0.02M", "single"), ("0.02M", "single-colbits"),
                 ("0.04M", "single"), ("0.04M", "single-colbits"),
@@ -570,7 +644,7 @@ class Integration(unittest.TestCase):
             result = subprocess.run(
                 ["bash", str(TOOLS / "tune_la.sh"), "-s", "0.02", "-v", "128",
                  "-c", "single", "-A", "ignored=single_copy=1 rowbits=1",
-                 "-T", "2", "-W", "1", "-t", "1", "-m", "10",
+                 "-T", "2", "-W", "1", "-t", "1", "-m", "10", "-P",
                  "-B", str(root / "bin"), "-o", str(out), "-L", str(root)],
                 env=dict(env, FAKE_IGNORE_ROWBITS="1"), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True,
@@ -582,7 +656,7 @@ class Integration(unittest.TestCase):
             result = subprocess.run(
                 ["bash", str(TOOLS / "tune_la.sh"), "-s", "0.02", "-v", "128",
                  "-c", "single", "-A", "ignored-cb=single_copy=1 colbits=1",
-                 "-T", "2", "-W", "1", "-t", "1", "-m", "10",
+                 "-T", "2", "-W", "1", "-t", "1", "-m", "10", "-P",
                  "-B", str(root / "bin"), "-o", str(out), "-L", str(root)],
                 env=dict(env, FAKE_IGNORE_COLBITS="1"), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True,

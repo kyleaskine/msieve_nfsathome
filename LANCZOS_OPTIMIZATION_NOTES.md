@@ -3144,3 +3144,118 @@ Tools, logs and results are in `/mnt/sieve-data/lpb_test`:
 `tools/msieve-7e262dc`, the filtering logs in `32_33/` and `32_32/`, and
 `*/bench/results.tsv`. The subsets and their matrices were deleted;
 `lpbsplit` rewrites both subsets in about 25 minutes.
+
+## 2026-12-17: colbits_snap benchmarks, streamed-bytes guard, and resident rowbits
+
+Following the removal of `row16` (`daba830`) and replacement of `col24` with
+per-block `colbits` (`43b0fd7`, `7e262dc`, `caaa127`, `7db632e`), power-of-two
+forward block snapping (`colbits_snap=0.15` default when streaming, skipped when
+resident) was timed on both a synthetic 28M streamed matrix and the real
+21.94M `C188_2712_2103` matrix (`21,943,205 x 21,943,494`, 2,578,893,507 sparse
+nonzeros, 117.52/col) on the RTX 5070 (12 GB, VBITS 128, `single_copy=1
+colbits=1 host_check=1`).
+
+### Synthetic 28M streamed A/B (`caaa127`)
+
+Generated with `tools/synthmat` (28M columns, TD 110 profile), `max_gpu_mem=7600`:
+
+| Setting | `colbits_snap` | Blocks (res/str) | Sparse needed | Streamed MB | MiB uploaded/iter | ms/iter | dims/s | Delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `rowbits=1` | `0` | 27 (15 / 12) | 6.89 GiB | 3,152 | 5,285 | 204.4 | 622.6 | — |
+| `rowbits=1` | `0.15` | 28 (16 / 12) | 6.71 GiB | 2,931 | 4,842 | 189.4 | **671.7** | **+7.9%** |
+| `rowbits=0` | `0` | 27 (10 / 17) | 9.30 GiB | 5,938 | 10,571 | 258.9 | 491.5 | — |
+| `rowbits=0` | `0.15` | 28 (11 / 17) | 9.24 GiB | 5,720 | 10,108 | 237.2 | **536.4** | **+9.1%** |
+
+### Real 21.94M C188 matrix (`7db632e`)
+
+Overnight full production solve on `C188_2712_2103` with `la_defaults.txt`
+(`fit_ratio = 1.40` → `single_copy=1 colbits=1 host_check=1`, `rowbits=0`)
+skipped snapping automatically, fit 100% resident at 8,159 MB (21 blocks at
+20..21 bits vs. 11,657 MB unpacked), finished 172,462 iterations in 32,519 s
+(~675 dims/s, 188.6 ms/iter), and factored the 188-digit number into `p83` x `p106`.
+
+Targeted `bench_la.sh` runs (`-W 20 -T 90` streamed, `-W 20 -T 60` resident,
+`la_defaults=0`, all passing integrity checks):
+
+| Regime | `colbits_snap` | Blocks (res/str) | Col bits | Sparse needed | Streamed MB | MiB uploaded/iter | ms/iter | dims/s | Delta |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Streamed `rowbits=1` (`max_gpu_mem=6200`) | `0` | 21 (9 / 12) | 20..21 | 6,763 MB | 3,839 | 6,453 | 179.2 | 710.2 | — |
+| Streamed `rowbits=1` (`max_gpu_mem=6200`) | default (`0.15`) | 22 (10 / 12) | 20 | 6,577 MB | 3,541 | 5,881 | 173.0 | **735.6** | **+3.6%** |
+| Streamed `rowbits=0` (`max_gpu_mem=7500`) | `0` | 21 (11 / 10) | 20..21 | 8,159 MB | 3,873 | 6,231 | 181.3 | **701.7** | — |
+| Streamed `rowbits=0` (`max_gpu_mem=7500`) | pre-guard `0.15` | 22 (11 / 11) | 20 | 8,053 MB | 3,982 | 6,495 | 183.6 | 693.1 | -1.2% |
+| Streamed `rowbits=0` (`max_gpu_mem=7500`) | guarded default | 21 (11 / 10) | 20..21 | 8,159 MB | 3,873 | 6,231 | 182.5 | 697.3 | kept unsnapped |
+| Resident `rowbits=1` (`max_gpu_mem=9300`) | default (skipped) | 21 (21 / 0) | 20..21 | 6,763 MB | 0 | 0 | 169.6 | 750.3 | — |
+| Resident `rowbits=1` (`max_gpu_mem=9300`) | forced `0.15` | 22 (22 / 0) | 20 | 6,577 MB | 0 | 0 | 169.4 | 751.2 | +0.1% |
+
+- **Streamed `rowbits=1`:** Snapping 14/22 forward blocks from 21 to 20 bits saved
+  188.4 MiB, moved a 10th block onto the GPU, cut PCIe uploads by 8.9%, and
+  gained **+3.6%** (confirmation check run with guard active: 732.1 dims/s,
+  identical 5,881 MiB/iter).
+- **Streamed `rowbits=0` quantization guard:** At `max_gpu_mem=7500`, snapping
+  saved 107.3 MiB overall (`8,159 -> 8,053 MB`), but 11 resident blocks left
+  ~372 MB unused (just shy of a 12th ~378 MB block), so the 22nd block increased
+  host-streamed bytes (`3,873 -> 3,982 MB`, 16 → 18 uploads/iter) and cost -1.2%.
+  `plan_matrix()` now dry-runs `choose_streamed()` on both plans when
+  `colbits_snap` is automatic (`!snap_given`) and keeps the unsnapped layout if
+  snapping still streams without reducing streamed bytes.
+- **Resident `rowbits=1`:** Skipping vs. forcing snap tied within noise (750.3
+  vs. 751.2 dims/s), and `rowbits=1` ran **~11% faster** than overnight's
+  resident `rowbits=0` (~675 dims/s) by shrinking row offsets from 1,758 MB to
+  55 MB (~1.7 GB less GPU DRAM read per iteration). `tools/tune_report.py`
+  now tests `rowbits=1` follow-ups on resident baselines as well as streamed
+  ones, while reserving `host_check=1` for layouts that still stream.
+
+## 2026-12-19: Profiling 29.56M Lanczos and 128-bit `segscan` (`ulonglong2`)
+
+After `colbits=1 rowbits=1` pushed large streamed runs out of PCIe-bound into
+kernel-bound territory, a completed real **29.56M** matrix (`29,562,455 x
+29,562,744`, 3.636B sparse nonzeros, 122.98/col, 16.25 GB on disk; full solve
+with `7db632e` finished in 16h20m at ~502 dims/s, 6,388 MiB/iter copied at 24.6
+GiB/s) was profiled on the RTX 5070 (12 GB, VBITS 128) with async per-iteration
+CUDA events and Nsight Compute (`ncu` 2026.4).
+
+### Per-phase breakdown and Nsight Compute findings
+
+- Exposed HtoD copy wait was **0.16 ms/iter (0.06%)** — transfers were 99.94%
+  hidden.
+- Raising `block_nnz` from 129M (29 blocks, ~16 MiB slice) to 260M (14 blocks,
+  ~34 MiB slice) slowed `scatter` by 5x (`90.3 -> 450.5 ms`) as random
+  `atomicXor`s overflowed L2, confirming the default `L2/3` block width.
+- `ncu` showed `csr_spmv_xor_scatter_kernel` already near hardware saturation at
+  **84.4% L2 throughput** (2.81 ms), whereas `csr_spmv_xor_segscan_kernel` ran
+  at only **67.4% memory / 50.6% DRAM** (3.73 ms): at `VBITS=128` (`VWORDS=2`),
+  two lanes handled each nonzero (`16` nonzeros/step), so every lane pair
+  duplicated `spmv_rowbits_cursor::at(j)` and `spmv_colbits_at_packed(...)`.
+- Replacing interior-row `atomicXor` with non-atomic `y[r] ^= v` was 34% slower
+  (`5.02` vs `3.76 ms`), because `atomicXor` lowers to fire-and-forget L2
+  reductions (`RED.E.XOR`) without waiting for `y[r]` to return to the SM.
+
+### 128-bit (`ulonglong2`) `segscan` optimization
+
+In `cub/spmv_engine.cu`, for even `VWORDS >= 2` (`VBITS=128`, `VBITS=256`),
+each lane now loads a 128-bit `ulonglong2` (two 64-bit words) from `x[col]`,
+halving lanes per nonzero (`1` lane/nnz, `32` nnz/step, default `SEGSCAN_UNROLL=1`
+at `VBITS=128`; `2` lanes/nnz, `16` nnz/step, default `SEGSCAN_UNROLL=2` at
+`VBITS=256`) and cutting row-cursor + column-unpack work in half while keeping
+`RED.E.XOR` atomics on completed rows.
+
+- `ncu` on a 29.56M-row x 1M-col `colbits + rowbits` block (`VBITS=128`):
+  `segscan` jumped from **67.4% -> 85.6% memory SOL** (**335 -> 446 GB/s DRAM**),
+  **3.73 -> 2.82 ms (-24.4%, +32% faster)**, with lower register pressure
+  (36-38 regs vs. 40).
+- Single-block sweeps across formats (`colbits`/`col32` x `rowbits`/`u32rows`):
+  - `VBITS=128` (`u=1`): **+18.3% to +32.9%** across every format and size.
+  - `VBITS=256` (`u=2`, 40 regs / 0 spills): **+7.7% to +19.5%** across all
+    single-copy 512k-col (16 MiB), 7M resident, and 786k-col `colbits` cases.
+
+Clean A/B on the real 29.56M matrix (`single_copy=1 colbits=1 rowbits=1
+host_check=1 max_gpu_mem=8800`, 50 profiled iterations, zero WDDM paging):
+
+| Phase | Old 2-lane `segscan` | New 1-lane 128-bit `segscan` | Delta |
+|---|---:|---:|---:|
+| `fwd_res` (15 blks) | 70.58 ms (4.705 ms/blk) | **57.89 ms (3.859 ms/blk)** | **-18.0%** |
+| `fwd_str` (14 blks) | 64.51 ms (4.608 ms/blk) | **53.30 ms (3.807 ms/blk)** | **-17.4%** |
+| `tr_res` + `tr_str` (unchanged) | 92.13 ms | 92.49 ms | +0.4% |
+| `fwd_dense` + `tr_dense` + `vv` | 21.30 ms | 21.15 ms | -0.7% |
+| **Profiled iter total** | **252.85 ms (503.2 dims/s)** | **226.56 ms (561.6 dims/s)** | **+11.6%** |
+| **`bench_la.sh` measured** | **490.1 dims/s (16h45m)** | **568.8 dims/s (14h26m)** | **+16.1% (-2h19m)** |
