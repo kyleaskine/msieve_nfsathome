@@ -210,6 +210,19 @@ spmv_colbits_at_packed(const uint32_t * __restrict__ data, uint32_t idx,
     return __funnelshift_r(p[0], p[1], lo) & mask;
 }
 
+/* Streaming-load (__ldcs, evict-first) variant for kernels whose random
+   vector working set competes for L2 against sequential column reads. */
+__device__ __forceinline__ uint32_t
+spmv_colbits_at_packed_cs(const uint32_t * __restrict__ data, uint32_t idx,
+                          uint32_t bits, uint32_t mask) {
+    uint64_t bit_off = (uint64_t)idx * bits;
+    uint32_t lo      = (uint32_t)bit_off;
+    uint32_t hi      = (uint32_t)(bit_off >> 32);
+    uint32_t w       = __funnelshift_r(lo, hi, 5u);
+    const uint32_t * __restrict__ p = data + w;
+    return __funnelshift_r(__ldcs(p), __ldcs(p + 1), lo) & mask;
+}
+
 /* General 0..32-bit device decoder (guards bits == 0 and 32-bit passthrough
    without a trailing pad word; SpMV packed-column kernels use
    spmv_colbits_at_packed directly to avoid per-gather branches). */

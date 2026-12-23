@@ -101,11 +101,14 @@ void vv_xor(void *dest_in, void *src_in, uint32 n) {
 	gpuvec_t *dest = (gpuvec_t *)dest_in;
 	gpudata_t *d = src->gpudata;
 	gpu_launch_t *launch = d->launch + GPU_K_XOR;
-
-	uint32 num_blocks = (n + launch->threads_per_block - 1) / 
-				launch->threads_per_block;
-
+	uint32 num_blocks;
 	void *args[3] = {&dest->gpu_vec, &src->gpu_vec, &n};
+
+	if (n == 0)
+		return;
+
+	num_blocks = (n + launch->threads_per_block - 1) /
+				launch->threads_per_block;
 
 	CUDA_TRY(cuLaunchKernel(launch->kernel_func, 
 				MIN(10000, num_blocks), 1, 1, launch->threads_per_block, 1, 1,
@@ -117,11 +120,14 @@ void vv_xor_gpu(void *dest_in, void *src_in, uint32 n, gpudata_t *d) {
 	CUdeviceptr dest = (CUdeviceptr) dest_in;
 	CUdeviceptr src = (CUdeviceptr) src_in;
 	gpu_launch_t *launch = d->launch + GPU_K_XOR;
-
-	uint32 num_blocks = (n + launch->threads_per_block - 1) / 
-				launch->threads_per_block;
-
+	uint32 num_blocks;
 	void *args[3] = {&dest, &src, &n};
+
+	if (n == 0)
+		return;
+
+	num_blocks = (n + launch->threads_per_block - 1) /
+				launch->threads_per_block;
 
 	CUDA_TRY(cuLaunchKernel(launch->kernel_func, 
 				MIN(10000, num_blocks), 1, 1, launch->threads_per_block, 1, 1,
@@ -133,11 +139,14 @@ void vv_mask(void *v_in, v_t mask, uint32 n) {
 	gpuvec_t *v = (gpuvec_t *)v_in;
 	gpudata_t *d = v->gpudata;
 	gpu_launch_t *launch = d->launch + GPU_K_MASK;
-
-	uint32 num_blocks = (n + launch->threads_per_block - 1) / 
-				launch->threads_per_block;
-
+	uint32 num_blocks;
 	void *args[3] = {&v->gpu_vec, &mask, &n};
+
+	if (n == 0)
+		return;
+
+	num_blocks = (n + launch->threads_per_block - 1) /
+				launch->threads_per_block;
 
 	CUDA_TRY(cuLaunchKernel(launch->kernel_func, 
 				MIN(10000, num_blocks), 1, 1, launch->threads_per_block, 1, 1,
@@ -333,10 +342,14 @@ void mul_NxB_BxB_acc_gpu(packed_matrix_t *matrix,
 
 	gpudata_t *d = (gpudata_t *)matrix->extra;
 	gpu_launch_t *launch = d->launch + GPU_K_INNER_PROD;
-	uint32 num_blocks = (n + launch->threads_per_block - 1) /
-				launch->threads_per_block;
-
+	uint32 num_blocks;
 	void *args[4] = {&y, &v, &x, &n};
+
+	if (n == 0)
+		return;
+
+	num_blocks = (n + launch->threads_per_block - 1) /
+				launch->threads_per_block;
 
 	LANCZOS_NVTX_PUSH("lanczos_kernel_inner_prod", LANCZOS_NVTX_COLOR_KERNEL);
 	CUDA_TRY(cuLaunchKernel(launch->kernel_func,
@@ -388,6 +401,87 @@ void vv_mul_NxB_BxB_acc(packed_matrix_t *matrix,
 #endif
 
 	LANCZOS_NVTX_POP();
+}
+
+/*-------------------------------------------------------------------*/
+void vv_lanczos_update(packed_matrix_t *matrix,
+			void *vnext_in, void *x_in,
+			void *v0_in, void *v1_in, void *v2_in,
+			const v_t *mask0,
+			v_t *d_mat, v_t *e_mat, v_t *f_mat, v_t *dx_mat,
+			uint32 n) {
+
+	if (n == 0)
+		return;
+
+#if VBITS <= 128 && !defined(LANCZOS_GPU_DEBUG)
+	{
+		gpuvec_t *vnext = (gpuvec_t *)vnext_in;
+		gpuvec_t *x = (gpuvec_t *)x_in;
+		gpuvec_t *v0 = (gpuvec_t *)v0_in;
+		gpuvec_t *v1 = (gpuvec_t *)v1_in;
+		gpuvec_t *v2 = (gpuvec_t *)v2_in;
+		gpudata_t *d = (gpudata_t *)matrix->extra;
+		gpu_launch_t *launch = d->launch + GPU_K_UPDATE;
+		CUdeviceptr v2_ptr = (v2 != NULL) ? v2->gpu_vec : v0->gpu_vec;
+		uint32 use_v2 = (v2 != NULL) ? 1u : 0u;
+		uint32 num_blocks = (n + launch->threads_per_block - 1) /
+					launch->threads_per_block;
+		v_t mats[4 * VBITS];
+		v_t m;
+		uint32 i;
+		void *args[9];
+
+		if (VWORDS == 2 &&
+		    ((vnext->gpu_vec | x->gpu_vec | v0->gpu_vec |
+		      v1->gpu_vec | v2_ptr) & 15u) != 0) {
+			if (mask0 != NULL)
+				vv_mask(vnext_in, *mask0, n);
+			vv_mul_NxB_BxB_acc(matrix, v0_in, d_mat, vnext_in, n);
+			vv_mul_NxB_BxB_acc(matrix, v1_in, e_mat, vnext_in, n);
+			if (v2_in != NULL)
+				vv_mul_NxB_BxB_acc(matrix, v2_in, f_mat, vnext_in, n);
+			vv_mul_NxB_BxB_acc(matrix, v0_in, dx_mat, x_in, n);
+			return;
+		}
+
+		LANCZOS_NVTX_PUSH("vv_lanczos_update", LANCZOS_NVTX_COLOR_VV);
+		memcpy(mats, d_mat, VBITS * sizeof(v_t));
+		memcpy(mats + VBITS, e_mat, VBITS * sizeof(v_t));
+		if (use_v2)
+			memcpy(mats + 2 * VBITS, f_mat, VBITS * sizeof(v_t));
+		memcpy(mats + 3 * VBITS, dx_mat, VBITS * sizeof(v_t));
+		CUDA_TRY(cuMemcpyHtoD(d->gpu_scratch, mats,
+					4 * VBITS * sizeof(v_t)))
+
+		for (i = 0; i < VWORDS; i++)
+			m.w[i] = (mask0 != NULL) ? mask0->w[i] : ~(uint64)0;
+
+		args[0] = &vnext->gpu_vec;
+		args[1] = &x->gpu_vec;
+		args[2] = &v0->gpu_vec;
+		args[3] = &v1->gpu_vec;
+		args[4] = &v2_ptr;
+		args[5] = &d->gpu_scratch;
+		args[6] = &m;
+		args[7] = &use_v2;
+		args[8] = &n;
+
+		CUDA_TRY(cuLaunchKernel(launch->kernel_func,
+				MIN(10000, num_blocks), 1, 1,
+				launch->threads_per_block, 1, 1,
+				0, NULL, args, NULL))
+		LANCZOS_NVTX_POP();
+	}
+#else
+	if (mask0 != NULL)
+		vv_mask(vnext_in, *mask0, n);
+	vv_mul_NxB_BxB_acc(matrix, v0_in, d_mat, vnext_in, n);
+	vv_mul_NxB_BxB_acc(matrix, v1_in, e_mat, vnext_in, n);
+	if (v2_in != NULL)
+		vv_mul_NxB_BxB_acc(matrix, v2_in, f_mat, vnext_in, n);
+	vv_mul_NxB_BxB_acc(matrix, v0_in, dx_mat, x_in, n);
+#endif
 }
 
 /*-------------------------------------------------------------------*/
@@ -565,14 +659,16 @@ void mul_BxN_NxB_gpu(packed_matrix_t *matrix,
 	gpudata_t *d = (gpudata_t *)matrix->extra;
 	gpu_launch_t *launch = d->launch + GPU_K_OUTER_PROD;
 	uint32 num_threads, num_blocks;
+	void *args[4] = {&x, &y, &xy, &n};
+
+	if (n == 0)
+		return;
 	
 	num_threads = MIN(256, launch->threads_per_block);	
 	num_blocks = (n + num_threads - 1) / num_threads;
 
 	num_blocks = MIN(num_blocks, 10000); 
 			/* (uint32)(125 * d->gpu_info->num_compute_units)); */
-
-	void *args[4] = {&x, &y, &xy, &n};
 
 	LANCZOS_NVTX_PUSH("lanczos_kernel_outer_prod", LANCZOS_NVTX_COLOR_KERNEL);
 	CUDA_TRY(cuLaunchKernel(launch->kernel_func,

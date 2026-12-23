@@ -3259,3 +3259,46 @@ host_check=1 max_gpu_mem=8800`, 50 profiled iterations, zero WDDM paging):
 | `fwd_dense` + `tr_dense` + `vv` | 21.30 ms | 21.15 ms | -0.7% |
 | **Profiled iter total** | **252.85 ms (503.2 dims/s)** | **226.56 ms (561.6 dims/s)** | **+11.6%** |
 | **`bench_la.sh` measured** | **490.1 dims/s (16h45m)** | **568.8 dims/s (14h26m)** | **+16.1% (-2h19m)** |
+
+## 2026-12-23: Fused `lanczos_vv` update and `scatter` `__ldcs` on 29.82M
+
+Further profiling on a fresh real **29.82M** matrix (`29,819,910 x 29,820,088`,
+3.876B sparse nonzeros, 129.97/col, RTX 5070 12 GB, `VBITS=128`,
+`single_copy=1 colbits=1 rowbits=1 host_check=1`) tested three remaining items:
+
+1. **`block_nnz=165M` (~21 MiB L2 slice):** Dropped from **556.4 -> 440.6
+   dims/s** (`tr` jumped from `3.06 ms/blk` at `16.0 MiB` / `2^20` cols to
+   `4.31 ms` at `19.6 MiB`, `7.92 ms` at `21.3 MiB`, and `11.1 ms` at
+   `23.0 MiB`), confirming the default `L2/3` (`16 MiB`) block width sits right
+   at Blackwell's L2 atomic cliff.
+2. **Fused `lanczos_vv` vector update (`lanczos_kernel_update`):** Replaced the
+   4-5 separate passes over 477 MB vectors (`vv_mask`, `vnext ^= v0*d`,
+   `vnext ^= v1*e`, optional `vnext ^= v2*f`, and `x ^= v0*dx`, deferring
+   `vv_mask` on non-check iterations) with one fused kernel for `VBITS <= 128`
+   (32 KiB SMEM at `VBITS=128`, 8 KiB at `VBITS=64`). Standalone `29.82M`
+   vector microbench: `11.34 -> 5.63 ms` (with `v2+mask`, 2.02x faster, 594 GB/s
+   = 88% DRAM peak) and `7.30 -> 4.86 ms` (without `v2`, 1.50x faster).
+3. **`scatter` streaming loads (`__ldcs`):** Using `__ldcs` on sequential
+   `colidx` (`spmv_colbits_at_packed_cs`) and `x[row]` reads in
+   `csr_spmv_xor_scatter_kernel` prevents them from evicting the 16 MiB `y[col]`
+   random-atomic working set from L2. A follow-up microbench on a 1M-col /
+   130M-nnz block showed `__ldcs` helps `VBITS=128` `colbits + rowbits`
+   (`2.502 -> 2.462 ms`, +1.6%) and `col32 + u32rows` (`2.688 -> 2.660 ms`,
+   +1.1%), is flat on `colbits + u32rows` (`2.742 -> 2.734 ms`, +0.3%), and
+   slightly regresses `VBITS=128` `col32 + rowbits` (`2.497 -> 2.532 ms`,
+   -1.4%) and `VBITS=256` `colbits + rowbits` (`2.470 -> 2.559 ms`, -3.5%, vs.
+   +5.3% on `col32 + rowbits` and -1.3%/-0.3% on `u32rows`). Accordingly,
+   `__ldcs` in `scatter` is gated to `VBITS <= 128 && COL_FMT == COL_FMT_BITS`.
+
+Full 29.82M profile (`bc22f1c` baseline vs. fused `lanczos_vv` + `scatter __ldcs`,
+50 measured iterations, 30 blocks, 20 snapped to 20-bit cols, 6,048 MiB/iter
+copied with 0.12 ms/iter exposed wait):
+
+| Phase | `bc22f1c` baseline | Fused `lanczos_vv` + `scatter __ldcs` | Delta |
+|---|---:|---:|---:|
+| `fwd_res` + `fwd_str` (`segscan`) | 112.31 ms | 110.15 ms | -1.9% |
+| `tr_res` + `tr_str` (`scatter`) | 91.79 ms (`3.06 ms/blk`) | **90.25 ms (`3.01 ms/blk`)** | **-1.7% (-1.54 ms)** |
+| **`vv_other` (`lanczos_vv`)** | **16.40 ms** | **12.33 ms** | **-24.8% (-4.07 ms)** |
+| `fwd_dense` + `tr_dense` + memsets | 6.71 ms | 6.64 ms | -0.07 ms |
+| **Profiled iter total** | **227.34 ms (559.7 dims/s)** | **219.49 ms (579.7 dims/s)** | **+3.6% (-7.85 ms)** |
+| **`bench_la.sh` measured** | **556.4 dims/s (14h53m)** | **584.9 dims/s (14h09m)** | **+5.1% (-44m)** |

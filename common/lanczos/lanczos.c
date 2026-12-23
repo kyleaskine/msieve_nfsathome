@@ -905,7 +905,7 @@ static v_t * block_lanczos_core(msieve_obj *obj,
 	v_t *winv[3], *vt_v0_next;
 	v_t *vt_a_v[2], *vt_a2_v[2], *vt_v0[3];
 	uint32 s[2][VBITS];
-	v_t d[VBITS], e[VBITS], f[VBITS], f2[VBITS];
+	v_t d[VBITS], e[VBITS], f[VBITS], f2[VBITS], dx[VBITS], tmp_b[VBITS];
 	uint32 i; 
 	uint32 dim0, dim1;
 	v_t mask0, mask1;
@@ -1098,13 +1098,11 @@ static v_t * block_lanczos_core(msieve_obj *obj,
 			}
 		}
 
-		/* begin the computation of the next v. First mask
-		   off the vectors that are included in this iteration */
+		/* begin the computation of the next v. Masking vnext can be
+		   folded into the fused vector update below unless this
+		   iteration runs an integrity check (which reads vnext). */
 
 		dim_solved += dim0;
-		if (!v_is_all_ones(mask0)) {
-			vv_mask(vnext, mask0, n);
-		}
 
 		/* begin the computation of the next v' * v0. For 
 		   the first three iterations, this requires a full 
@@ -1145,99 +1143,104 @@ static v_t * block_lanczos_core(msieve_obj *obj,
 			iter >= 4 && iter - check_iter > 3;
 #endif
 
-		if (check_interval && (dim_solved >= next_check ||
+		{
+			uint32 do_check = check_interval && (
+				dim_solved >= next_check ||
 #ifndef HAVE_MPI
-		    stop ||
+				stop ||
 #endif
-		    dim_solved >= next_dump)) {
+				dim_solved >= next_dump);
+			uint32 mask_deferred = !v_is_all_ones(mask0);
+			uint32 use_v2 = !v_is_all_ones(mask1);
 
-			vv_mul_BxN_NxB(packed_matrix,
-				check_upload(v0, scratch, vnext, n), vnext, d, n);
-			for (i = 0; i < VBITS; i++) {
-				if (!v_is_all_zeros(d[i])) {
-					logprintf(obj, "error: corrupt state, "
-					       "please restart from "
-					       "checkpoint\n");
-					printf("\nerror: corrupt state, "
-					       "please restart from "
-					       "checkpoint\n");
-#ifdef HAVE_MPI
-					MPI_Abort(MPI_COMM_WORLD, 
-							MPI_ERR_ASSERT);
-#else
-					exit(-1);
-#endif
+			if (do_check) {
+				if (mask_deferred) {
+					vv_mask(vnext, mask0, n);
+					mask_deferred = 0;
 				}
+				vv_mul_BxN_NxB(packed_matrix,
+					check_upload(v0, scratch, vnext, n), vnext, d, n);
+				for (i = 0; i < VBITS; i++) {
+					if (!v_is_all_zeros(d[i])) {
+						logprintf(obj, "error: corrupt state, "
+						       "please restart from "
+						       "checkpoint\n");
+						printf("\nerror: corrupt state, "
+						       "please restart from "
+						       "checkpoint\n");
+#ifdef HAVE_MPI
+						MPI_Abort(MPI_COMM_WORLD, 
+								MPI_ERR_ASSERT);
+#else
+						exit(-1);
+#endif
+					}
+				}
+				/* check passed */
+				next_check = ((dim_solved + 6 * VBITS) /
+						check_interval + 1) * check_interval;
+				check_capture(v0, vnext, n);
+				check_iter = iter;
 			}
-			/* check passed */
-			next_check = ((dim_solved + 6 * VBITS) /
-					check_interval + 1) * check_interval;
-			check_capture(v0, vnext, n);
-			check_iter = iter;
-		}
 
-		/* compute d, fold it into vnext and update v'*v0 */
-
-		for (i = 0; i < VBITS; i++) {
-			d[i] = v_xor(vt_a_v[0][i],
-					v_and(vt_a2_v[0][i], mask0));
-		}
-
-		mul_BxB_BxB(winv[0], d, d);
-
-		for (i = 0; i < VBITS; i++)
-			d[i] = v_xor(d[i], bitmask[i]);
-
-		vv_mul_NxB_BxB_acc(packed_matrix, v[0], d, vnext, n);
-
-		transpose_BxB(d, d);
-		mul_BxB_BxB(d, vt_v0[0], vt_v0_next);
-
-		/* compute e, fold it into vnext and update v'*v0 */
-
-		mul_BxB_BxB(winv[1], vt_a_v[0], e);
-
-		for (i = 0; i < VBITS; i++)
-			e[i] = v_and(e[i], mask0);
-
-		vv_mul_NxB_BxB_acc(packed_matrix, v[1], e, vnext, n);
-
-		transpose_BxB(e, e);
-		mul_BxB_BxB(e, vt_v0[1], e);
-		for (i = 0; i < VBITS; i++)
-			vt_v0_next[i] = v_xor(vt_v0_next[i], e[i]);
-
-		/* compute f, fold it in. Montgomery shows that 
-		   this is unnecessary (f would be zero) if the 
-		   previous value of v had full rank */
-		if (!v_is_all_ones(mask1)) {
-			mul_BxB_BxB(vt_a_v[1], winv[1], f);
-
-			for (i = 0; i < VBITS; i++)
-				f[i] = v_xor(f[i], bitmask[i]);
-
-			mul_BxB_BxB(winv[2], f, f);
+			/* compute d, e, optional f, and dx, update v'*v0,
+			   then fold all vector updates into one pass over
+			   vnext, x, v[0], v[1], and optional v[2] */
 
 			for (i = 0; i < VBITS; i++) {
-				f2[i] = v_and(mask0, 
-					    v_xor(vt_a_v[1][i],
-						  v_and(vt_a2_v[1][i], mask1)));
+				d[i] = v_xor(vt_a_v[0][i],
+						v_and(vt_a2_v[0][i], mask0));
 			}
 
-			mul_BxB_BxB(f, f2, f);
+			mul_BxB_BxB(winv[0], d, d);
 
-			vv_mul_NxB_BxB_acc(packed_matrix, v[2], f, vnext, n);
-
-			transpose_BxB(f, f);
-			mul_BxB_BxB(f, vt_v0[2], f);
 			for (i = 0; i < VBITS; i++)
-				vt_v0_next[i] = v_xor(vt_v0_next[i], f[i]);
+				d[i] = v_xor(d[i], bitmask[i]);
+
+			transpose_BxB(d, tmp_b);
+			mul_BxB_BxB(tmp_b, vt_v0[0], vt_v0_next);
+
+			mul_BxB_BxB(winv[1], vt_a_v[0], e);
+
+			for (i = 0; i < VBITS; i++)
+				e[i] = v_and(e[i], mask0);
+
+			transpose_BxB(e, tmp_b);
+			mul_BxB_BxB(tmp_b, vt_v0[1], tmp_b);
+			for (i = 0; i < VBITS; i++)
+				vt_v0_next[i] = v_xor(vt_v0_next[i], tmp_b[i]);
+
+			/* Montgomery shows f is zero if the previous
+			   value of v had full rank */
+			if (use_v2) {
+				mul_BxB_BxB(vt_a_v[1], winv[1], f);
+
+				for (i = 0; i < VBITS; i++)
+					f[i] = v_xor(f[i], bitmask[i]);
+
+				mul_BxB_BxB(winv[2], f, f);
+
+				for (i = 0; i < VBITS; i++) {
+					f2[i] = v_and(mask0, 
+						    v_xor(vt_a_v[1][i],
+							  v_and(vt_a2_v[1][i], mask1)));
+				}
+
+				mul_BxB_BxB(f, f2, f);
+
+				transpose_BxB(f, tmp_b);
+				mul_BxB_BxB(tmp_b, vt_v0[2], tmp_b);
+				for (i = 0; i < VBITS; i++)
+					vt_v0_next[i] = v_xor(vt_v0_next[i], tmp_b[i]);
+			}
+
+			mul_BxB_BxB(winv[0], vt_v0[0], dx);
+
+			vv_lanczos_update(packed_matrix, vnext, x,
+					v[0], v[1], use_v2 ? v[2] : NULL,
+					mask_deferred ? &mask0 : NULL,
+					d, e, use_v2 ? f : NULL, dx, n);
 		}
-
-		/* update the computed solution 'x' */
-
-		mul_BxB_BxB(winv[0], vt_v0[0], d);
-		vv_mul_NxB_BxB_acc(packed_matrix, v[0], d, x, n);
 
 		/* rotate all the variables */
 

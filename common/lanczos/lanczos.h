@@ -266,6 +266,12 @@ void vv_mask(void *v, v_t mask, uint32 n);
 void vv_mul_NxB_BxB_acc(packed_matrix_t *A, void *v, v_t *x, 
 			void *y, uint32 n);
 
+void vv_lanczos_update(packed_matrix_t *A, void *vnext, void *x,
+			void *v0, void *v1, void *v2,
+			const v_t *mask0,
+			v_t *d, v_t *e, v_t *f, v_t *dx,
+			uint32 n);
+
 void vv_mul_BxN_NxB(packed_matrix_t *A, void *x, void *y, 
 			v_t *xy, uint32 n);
 

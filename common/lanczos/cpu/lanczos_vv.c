@@ -542,3 +542,20 @@ void vv_mul_BxN_NxB(packed_matrix_t *matrix,
 #endif
 	free(xytmp);
 }
+
+/*-------------------------------------------------------------------*/
+void vv_lanczos_update(packed_matrix_t *matrix,
+			void *vnext, void *x,
+			void *v0, void *v1, void *v2,
+			const v_t *mask0,
+			v_t *d, v_t *e, v_t *f, v_t *dx,
+			uint32 n) {
+
+	if (mask0 != NULL)
+		vv_mask(vnext, *mask0, n);
+	vv_mul_NxB_BxB_acc(matrix, v0, d, vnext, n);
+	vv_mul_NxB_BxB_acc(matrix, v1, e, vnext, n);
+	if (v2 != NULL)
+		vv_mul_NxB_BxB_acc(matrix, v2, f, vnext, n);
+	vv_mul_NxB_BxB_acc(matrix, v0, dx, x, n);
+}

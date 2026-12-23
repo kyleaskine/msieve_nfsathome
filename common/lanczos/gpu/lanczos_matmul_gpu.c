@@ -41,6 +41,9 @@ static const char * gpu_kernel_names[] =
 	"lanczos_kernel_xor",
 	"lanczos_kernel_inner_prod",
 	"lanczos_kernel_outer_prod",
+#if VBITS <= 128
+	"lanczos_kernel_update",
+#endif
 };
  
 typedef struct {
@@ -2512,9 +2515,18 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 		exit(-1);
 	}
 
-	/* allocate scratch arrays */
+	/* allocate scratch arrays (holds up to 4 VBITS x VBITS matrices
+	   for the fused Lanczos vector update kernel) */
 
-	CUDA_TRY(cuMemAlloc(&d->gpu_scratch, VBITS * sizeof(v_t)))
+	CUDA_TRY(cuMemAlloc(&d->gpu_scratch, 4 * VBITS * sizeof(v_t)))
+
+#if VBITS <= 128 && !defined(LANCZOS_GPU_DEBUG)
+	logprintf(obj, "using fused Lanczos vector update kernel (VBITS=%d)\n",
+			VBITS);
+#else
+	logprintf(obj, "using unfused Lanczos vector update kernels (VBITS=%d)\n",
+			VBITS);
+#endif
 
 	/* the storage options: single_copy (only A on the card, not A^T),
 	   colbits, rowbits and host_check, as given on the command line

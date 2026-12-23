@@ -135,6 +135,147 @@ lanczos_kernel_inner_prod(v_t *y, v_t *v,
 
 #endif
 
+#if VBITS <= 128
+
+/* Fused block Lanczos vector update:
+   vnext[i] = (vnext[i] & mask0) ^ (v0[i] * d) ^ (v1[i] * e) [^ (v2[i] * f)]
+   x[i]    ^= (v0[i] * dx)
+   mats holds 4 contiguous VBITS x VBITS matrices: d, e, f, dx.
+   Shared memory: 4 * (VBITS / 4) * 16 * sizeof(v_t) = 8 KiB at VBITS=64,
+   32 KiB at VBITS=128. */
+
+__global__ void
+lanczos_kernel_update(v_t * __restrict__ vnext,
+                      v_t * __restrict__ x,
+                      const v_t * __restrict__ v0,
+                      const v_t * __restrict__ v1,
+                      const v_t * __restrict__ v2,
+                      const v_t * __restrict__ mats,
+                      v_t mask0,
+                      uint32 use_v2,
+                      uint32 n)
+{
+	const uint32 NG = VBITS / 4;
+	const uint32 num_threads = gridDim.x * blockDim.x;
+	const uint32 grid_id = blockIdx.x * blockDim.x + threadIdx.x;
+	uint32 i, j;
+
+#if VWORDS == 2
+	__shared__ ulonglong2 t[4][VBITS / 4][16];
+
+	for (i = threadIdx.x; i < 4 * NG * 16; i += blockDim.x) {
+		uint32 mt = i / (NG * 16);
+		if (mt == 2 && !use_v2) continue;
+		uint32 rem = i - mt * (NG * 16);
+		uint32 g = rem >> 4;
+		uint32 m = rem & 15;
+		const v_t *mat = mats + mt * VBITS;
+		uint64 a0 = 0, a1 = 0;
+
+#pragma unroll
+		for (j = 0; j < 4; j++) {
+			if (m & (1u << j)) {
+				a0 ^= mat[4 * g + j].w[0];
+				a1 ^= mat[4 * g + j].w[1];
+			}
+		}
+		t[mt][g][m] = make_ulonglong2(a0, a1);
+	}
+	__syncthreads();
+
+	for (i = grid_id; i < n; i += num_threads) {
+		ulonglong2 vn = reinterpret_cast<const ulonglong2 *>(vnext)[i];
+		ulonglong2 a = reinterpret_cast<const ulonglong2 *>(v0)[i];
+		ulonglong2 xv = reinterpret_cast<const ulonglong2 *>(x)[i];
+		ulonglong2 b = reinterpret_cast<const ulonglong2 *>(v1)[i];
+
+		vn.x &= mask0.w[0];
+		vn.y &= mask0.w[1];
+
+#pragma unroll
+		for (j = 0; j < NG; j++) {
+			uint32 m = (uint32)(((j < 16 ? a.x : a.y) >> (4 * (j & 15))) & 15u);
+			ulonglong2 td = t[0][j][m];
+			ulonglong2 td2 = t[3][j][m];
+			vn.x ^= td.x;  vn.y ^= td.y;
+			xv.x ^= td2.x; xv.y ^= td2.y;
+		}
+		reinterpret_cast<ulonglong2 *>(x)[i] = xv;
+
+#pragma unroll
+		for (j = 0; j < NG; j++) {
+			uint32 m = (uint32)(((j < 16 ? b.x : b.y) >> (4 * (j & 15))) & 15u);
+			ulonglong2 te = t[1][j][m];
+			vn.x ^= te.x; vn.y ^= te.y;
+		}
+
+		if (use_v2) {
+			ulonglong2 c = reinterpret_cast<const ulonglong2 *>(v2)[i];
+#pragma unroll
+			for (j = 0; j < NG; j++) {
+				uint32 m = (uint32)(((j < 16 ? c.x : c.y) >> (4 * (j & 15))) & 15u);
+				ulonglong2 tf = t[2][j][m];
+				vn.x ^= tf.x; vn.y ^= tf.y;
+			}
+		}
+		reinterpret_cast<ulonglong2 *>(vnext)[i] = vn;
+	}
+#else
+	__shared__ uint64 t[4][VBITS / 4][16];
+
+	for (i = threadIdx.x; i < 4 * NG * 16; i += blockDim.x) {
+		uint32 mt = i / (NG * 16);
+		if (mt == 2 && !use_v2) continue;
+		uint32 rem = i - mt * (NG * 16);
+		uint32 g = rem >> 4;
+		uint32 m = rem & 15;
+		const v_t *mat = mats + mt * VBITS;
+		uint64 a0 = 0;
+
+#pragma unroll
+		for (j = 0; j < 4; j++) {
+			if (m & (1u << j))
+				a0 ^= mat[4 * g + j].w[0];
+		}
+		t[mt][g][m] = a0;
+	}
+	__syncthreads();
+
+	for (i = grid_id; i < n; i += num_threads) {
+		uint64 vn = vnext[i].w[0] & mask0.w[0];
+		uint64 a = v0[i].w[0];
+		uint64 xv = x[i].w[0];
+		uint64 b = v1[i].w[0];
+
+#pragma unroll
+		for (j = 0; j < NG; j++) {
+			uint32 m = (uint32)((a >> (4 * j)) & 15u);
+			vn ^= t[0][j][m];
+			xv ^= t[3][j][m];
+		}
+		x[i].w[0] = xv;
+
+#pragma unroll
+		for (j = 0; j < NG; j++) {
+			uint32 m = (uint32)((b >> (4 * j)) & 15u);
+			vn ^= t[1][j][m];
+		}
+
+		if (use_v2) {
+			uint64 c = v2[i].w[0];
+#pragma unroll
+			for (j = 0; j < NG; j++) {
+				uint32 m = (uint32)((c >> (4 * j)) & 15u);
+				vn ^= t[2][j][m];
+			}
+		}
+		vnext[i].w[0] = vn;
+	}
+#endif
+}
+
+#endif
+
 /*------------------------------------------------------------------------*/
 
 /* thanks to Patrick Stach for ideas on this */

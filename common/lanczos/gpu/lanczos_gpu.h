@@ -144,6 +144,9 @@ enum {
 	GPU_K_XOR,
 	GPU_K_INNER_PROD,
 	GPU_K_OUTER_PROD,
+#if VBITS <= 128
+	GPU_K_UPDATE,
+#endif
 	NUM_GPU_FUNCTIONS /* must be last */
 };
 

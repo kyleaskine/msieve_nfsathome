@@ -80,6 +80,17 @@ __device__ __forceinline__ uint32_t csr_col(const uint32_t * __restrict__ p,
     return p[j];
 }
 
+template<int COL_FMT>
+__device__ __forceinline__ uint32_t csr_scatter_col(const uint32_t * __restrict__ p,
+                                                    uint32_t j, uint32_t col_bits,
+                                                    uint32_t col_mask) {
+#if VBITS <= 128
+    if (COL_FMT == COL_FMT_BITS)
+        return spmv_colbits_at_packed_cs(p, j, col_bits, col_mask);
+#endif
+    return csr_col<COL_FMT>(p, j, col_bits, col_mask);
+}
+
 // upper_bound: find smallest r such that rowptr[r] > idx. Returns r in [1..num_rows]
 __device__ __forceinline__ int csr_upper_bound(const uint32_t* rowptr, int num_rows, uint32_t idx) {
     int lo = 0, hi = num_rows;
@@ -416,8 +427,16 @@ __global__ void csr_spmv_xor_scatter_kernel(const uint32_t* __restrict__ rowptr,
 
     for (uint32_t j = seg_begin + group; j < seg_end; j += GROUPS) {
         const uint32_t row = rows.at(j);
-        unsigned long long xv = x[row].w[word];
-        atomicXor(&y[csr_col<COL_FMT>(colidx, j, col_bits, col_mask)].w[word], xv);
+        unsigned long long xv;
+#if VBITS <= 128
+        if (COL_FMT == COL_FMT_BITS)
+            xv = __ldcs(&x[row].w[word]);
+        else
+            xv = x[row].w[word];
+#else
+        xv = x[row].w[word];
+#endif
+        atomicXor(&y[csr_scatter_col<COL_FMT>(colidx, j, col_bits, col_mask)].w[word], xv);
     }
 }
 
