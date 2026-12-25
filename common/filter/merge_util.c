@@ -16,16 +16,18 @@ $Id$
 #include "merge_util.h"
 
 /*--------------------------------------------------------------------*/
-#define MERGE_POOL_MAX_WORDS 2048
-#define MERGE_POOL_NUM_CLASSES 20
+#define MERGE_POOL_MAX_WORDS 3072
+#define MERGE_POOL_NUM_CLASSES 21
 #define MERGE_POOL_SLAB_BYTES (16 * 1024 * 1024)
 
 /* 1.5x-ish size classes track the natural growth pattern of relation and
    adjacency arrays much more closely than powers of two. This cuts internal
-   fragmentation and improves cache density in full merge. */
+   fragmentation and improves cache density in full merge. Covering up to
+   3072 words also keeps every relation_set_t payload inside the slab pool
+   (MAX_RELSET_SIZE + RELSET_ACTIVE_MASK = 2111 <= 3072). */
 static const uint16 merge_pool_class_words[MERGE_POOL_NUM_CLASSES] = {
 	2, 4, 6, 8, 12, 16, 24, 32, 48, 64,
-	96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048
+	96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072
 };
 
 /* Heap list links use 32-bit references. Values below this are ideal IDs;
@@ -43,6 +45,8 @@ struct merge_mem_pool_t {
 	uint8 *next_block[MERGE_POOL_NUM_CLASSES];
 	size_t blocks_left[MERGE_POOL_NUM_CLASSES];
 	merge_pool_slab_t *slabs;
+	size_t slab_bytes;
+	size_t external_bytes;
 };
 
 static uint32 merge_pool_class(uint32 words, uint32 *class_words) {
@@ -84,13 +88,22 @@ void merge_mem_pool_destroy(merge_mem_pool_t *pool) {
 	free(pool);
 }
 
+size_t merge_mem_pool_bytes(const merge_mem_pool_t *pool) {
+	if (pool == NULL)
+		return 0;
+	return pool->slab_bytes + pool->external_bytes;
+}
+
 uint32 *merge_mem_alloc(merge_mem_pool_t *pool, uint32 words) {
 	uint32 idx, class_words;
 	void *p;
 	if (words == 0)
 		return NULL;
-	if (pool == NULL || words > MERGE_POOL_MAX_WORDS)
+	if (pool == NULL || words > MERGE_POOL_MAX_WORDS) {
+		if (pool != NULL)
+			pool->external_bytes += (size_t)words * sizeof(uint32);
 		return (uint32 *)xmalloc((size_t)words * sizeof(uint32));
+	}
 	idx = merge_pool_class(words, &class_words);
 	if (pool->free_list[idx] != NULL) {
 		p = pool->free_list[idx];
@@ -114,6 +127,7 @@ uint32 *merge_mem_alloc(merge_mem_pool_t *pool, uint32 words) {
 			slab->mem = mem;
 			slab->next = pool->slabs;
 			pool->slabs = slab;
+			pool->slab_bytes += slab_bytes;
 			pool->next_block[idx] = mem;
 			pool->blocks_left[idx] = nblocks;
 		}
@@ -129,6 +143,11 @@ void merge_mem_free(merge_mem_pool_t *pool, uint32 *ptr, uint32 words) {
 	if (ptr == NULL)
 		return;
 	if (pool == NULL || words > MERGE_POOL_MAX_WORDS) {
+		if (pool != NULL) {
+			size_t b = (size_t)words * sizeof(uint32);
+			pool->external_bytes = (pool->external_bytes >= b) ?
+					(pool->external_bytes - b) : 0;
+		}
 		free(ptr);
 		return;
 	}
@@ -151,8 +170,20 @@ uint32 *merge_mem_realloc(merge_mem_pool_t *pool, uint32 *ptr,
 	if (pool == NULL || old_words > MERGE_POOL_MAX_WORDS ||
 	    new_words > MERGE_POOL_MAX_WORDS) {
 		if (pool == NULL || (old_words > MERGE_POOL_MAX_WORDS &&
-				new_words > MERGE_POOL_MAX_WORDS))
-			return (uint32 *)xrealloc(ptr, (size_t)new_words * sizeof(uint32));
+				new_words > MERGE_POOL_MAX_WORDS)) {
+			out = (uint32 *)xrealloc(ptr, (size_t)new_words * sizeof(uint32));
+			if (pool != NULL) {
+				size_t old_b = (size_t)old_words * sizeof(uint32);
+				size_t new_b = (size_t)new_words * sizeof(uint32);
+				if (new_b >= old_b)
+					pool->external_bytes += new_b - old_b;
+				else if (pool->external_bytes >= old_b - new_b)
+					pool->external_bytes -= old_b - new_b;
+				else
+					pool->external_bytes = 0;
+			}
+			return out;
+		}
 		out = merge_mem_alloc(pool, new_words);
 		memcpy(out, ptr, (size_t)MIN(old_words, new_words) * sizeof(uint32));
 		merge_mem_free(pool, ptr, old_words);
@@ -374,6 +405,7 @@ void heap_init(heap_t *heap) {
 	heap->num_ideals = 0;
 	heap->next_bin = heap->num_bins;
 	heap->worst_bin = (uint32)(-1);
+	heap->use_fillin_key = 0;
 	heap->hashtable = (ideal_set_t *)xcalloc((size_t)heap->num_bins,
 						sizeof(ideal_set_t));
 
@@ -405,19 +437,33 @@ static INLINE ideal_set_t *heap_ref_node(heap_t *heap,
 	return ideal_list->list + ref;
 }
 
-static uint32 heap_compute_key(ideal_set_t *ideal) {
+static uint32 heap_compute_key(const heap_t *heap, ideal_set_t *ideal) {
 	uint64 key;
+	uint64 c, w;
 
-	/* the heap is used to pick the next ideal to be merged,
-	   and the key is the maximum amount of fill-in that can
-	   occur when the merge takes place. The key computation
-	   implements the Markowitz criterion. */
+	/* In full merge (use_fillin_key == 1), key ideals by net fill-in
+	   incurred when eliminated: singletons (c = 1) delete a relation set
+	   for free (key 0), 2-way merges (c = 2) strictly reduce total weight
+	   by 2 (key 1), and k-way merges (c >= 3) add at most
+	   (c - 2) * (w_min - 2) net fill-in after the pivot is removed.
+	   In cycle optimization (merge_post.c, use_fillin_key == 0), the heap
+	   holds relations keyed by the lightest containing cycle's relation
+	   count, so keep the original Markowitz key (c - 1) * w to preserve
+	   cheapest-first ordering across c = 2 relations. */
 
 	if (ideal->num_relsets == 0)
 		return (uint32)(-1);
 
-	key = ((uint64)ideal->num_relsets - 1) *
-	      ((uint64)ideal->min_relset_size - 1);
+	c = ideal->num_relsets;
+	w = ideal->min_relset_size;
+	if (!heap->use_fillin_key)
+		key = (c - 1) * w;
+	else if (c == 1)
+		key = 0;
+	else if (c == 2)
+		key = 1;
+	else
+		key = 2 + (c - 2) * (w > 2 ? w - 2 : 1);
 	return (uint32)MIN(key, (uint64)HEAP_MAX_KEY);
 }
 
@@ -428,7 +474,7 @@ void heap_add_ideal(heap_t *heap,
 
 	ideal_set_t *head;
 	ideal_set_t *new_node = ideal_list->list + ideal;
-	uint32 key = heap_compute_key(new_node);
+	uint32 key = heap_compute_key(heap, new_node);
 	uint32 node_ref = ideal;
 
 	if (key == (uint32)(-1)) {
@@ -830,8 +876,9 @@ void merge_two_relsets(relation_set_t *r1, relation_set_t *r2,
 			relation_set_t *r_out, merge_aux_t *aux) {
 
 	uint32 i;
-	uint32 max_relations = r1->num_relations + r2->num_relations;
-	uint32 max_ideals = r1->num_large_ideals + r2->num_large_ideals - 2;
+	uint32 max_relations = (uint32)r1->num_relations + r2->num_relations;
+	uint32 raw_ideals = (uint32)r1->num_large_ideals + r2->num_large_ideals;
+	uint32 max_ideals = raw_ideals >= 2 ? raw_ideals - 2 : 0;
 
 	memset(r_out, 0, sizeof(relation_set_t));
 
@@ -873,6 +920,11 @@ void merge_two_relsets(relation_set_t *r1, relation_set_t *r2,
 				r1->num_large_ideals,
 				r2->data + r2->num_relations,
 				r2->num_large_ideals);
+	if (i > RELSET_ACTIVE_MASK) {
+		printf("error: list of merged ideals exceeds active-count range (%u > %u)\n",
+				i, (uint32)RELSET_ACTIVE_MASK);
+		exit(-1);
+	}
 
 	r_out->num_large_ideals = i;
 

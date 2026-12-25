@@ -293,6 +293,7 @@ static uint32 combine_relations(la_col_t *col, relation_t *rlist,
 
 	uint32 i, j, k;
 	uint32 num_merged = 0;
+	uint32 dense_row_words = (num_dense_rows + 31) / 32;
 	ideal_t tmp_ideals[MAX_COL_IDEALS];
 	uint32 num_tmp_ideals;
 
@@ -322,8 +323,11 @@ static uint32 combine_relations(la_col_t *col, relation_t *rlist,
 			printf("error: overflow reading ideals\n");
 			exit(-1);
 		}
-		if (num_merged + new_ideals.ideal_count >= MAX_COL_IDEALS) {
-			printf("error: overflow merging ideals\n");
+		if ((uint64)num_merged + new_ideals.ideal_count +
+				dense_row_words > MAX_COL_IDEALS) {
+			printf("error: overflow merging ideals (%u + %u + %u > %u)\n",
+					num_merged, new_ideals.ideal_count,
+					dense_row_words, (uint32)MAX_COL_IDEALS);
 			exit(-1);
 		}
 		if (new_ideals.ideal_count > 1) {
@@ -379,7 +383,7 @@ static uint32 combine_relations(la_col_t *col, relation_t *rlist,
 
 /* cycles handled per parallel pass; each one reserves a worst-case
    slot in the pool, so this also sets the scratch footprint */
-#define MATBUILD_CHUNK 4096
+#define MATBUILD_CHUNK 2048
 
 static void build_matrix_core(msieve_obj *obj, la_col_t *cycle_list,
 			uint32 num_cycles, relation_t *rlist,
@@ -560,6 +564,13 @@ static void build_matrix_core(msieve_obj *obj, la_col_t *cycle_list,
 
 			/* save the matrix entries to disk */
 
+			if ((uint64)k + dense_row_words > MAX_COL_IDEALS) {
+				logprintf(obj, "error: column %u exceeds MAX_COL_IDEALS "
+						"(%u + %u > %u)\n",
+						chunk_start + ci, k, dense_row_words,
+						(uint32)MAX_COL_IDEALS);
+				exit(-1);
+			}
 			if (fwrite(&k, sizeof(uint32), 1, matrix_fp) != 1 ||
 			    fwrite(mapped_ideals, sizeof(uint32), (size_t)k,
 					matrix_fp) != k ||

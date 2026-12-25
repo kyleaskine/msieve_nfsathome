@@ -191,7 +191,8 @@ static void set_filtering_bounds(msieve_obj *obj, factor_base_t *fb,
 
 static uint32 do_merge(msieve_obj *obj, filter_t *filter,
 			merge_t *merge, double target_density,
-			const char *ckpt_path, uint32 commit_ckpt) {
+			uint64 ram_size, const char *ckpt_path,
+			uint32 commit_ckpt) {
 
 	uint32 relations_needed;
 	uint32 extra_needed = filter->target_excess;
@@ -218,6 +219,7 @@ static uint32 do_merge(msieve_obj *obj, filter_t *filter,
 	/* build the matrix */
 
 	merge->num_extra_relations = NUM_EXTRA_RELATIONS;
+	merge->max_mem_bytes = ram_size;
 
 	merge->target_density = DEFAULT_TARGET_DENSITY;
 	if (target_density != 0)
@@ -249,7 +251,8 @@ static uint32 do_merge(msieve_obj *obj, filter_t *filter,
    Returns the relations needed, as do_merge() does. */
 
 static uint32 do_merge_multi(msieve_obj *obj, filter_t *filter,
-			const double *targets, uint32 num_targets) {
+			const double *targets, uint32 num_targets,
+			uint64 ram_size) {
 
 	uint32 d;
 	uint32 relations_needed;
@@ -268,6 +271,7 @@ static uint32 do_merge_multi(msieve_obj *obj, filter_t *filter,
 
 	memset(&merge, 0, sizeof(merge));
 	merge.num_extra_relations = NUM_EXTRA_RELATIONS;
+	merge.max_mem_bytes = ram_size;
 	filter_merge_init(obj, filter);
 	filter_merge_2way(obj, filter, &merge);
 
@@ -313,7 +317,8 @@ static uint32 do_merge_multi(msieve_obj *obj, filter_t *filter,
 static uint32 do_partial_filtering(msieve_obj *obj, filter_t *filter,
 				merge_t *merge, uint32 entries_r,
 				uint32 entries_a, double target_density,
-				uint32 max_weight, const char *ckpt_path) {
+				uint32 max_weight, uint64 ram_size,
+				const char *ckpt_path) {
 
 	uint32 relations_needed;
 	uint32 num_relations = filter->num_relations;
@@ -334,7 +339,7 @@ static uint32 do_partial_filtering(msieve_obj *obj, filter_t *filter,
 
 		if ((relations_needed = do_merge(obj, filter,
 						merge, target_density,
-						ckpt_path, 0)) > 0) {
+						ram_size, ckpt_path, 0)) > 0) {
 			/* a rejected earlier attempt may have left one */
 			filter_merge_checkpoint_commit(obj, ckpt_path, 0);
 			return relations_needed;
@@ -370,6 +375,7 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 	time_t wall_time = time(NULL);
 	uint64 savefile_size = get_file_size(obj->savefile.name);
 	uint64 ram_size = 0;
+	uint64 merge_ram_budget = 0;
 	char ckpt_buf[256];
 	const char *ckpt_path = NULL;
 	uint64 max_relations = 0;
@@ -411,6 +417,7 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 		tmp = strstr(obj->nfs_args, "filter_mem_mb=");
 		if (tmp != NULL) {
 			ram_size = strtoull(tmp + 14, NULL, 10) << 20;
+			merge_ram_budget = ram_size;
 			logprintf(obj, "setting memory use to %.1f MB\n",
 					(double)ram_size / 1048576);
 		}
@@ -535,6 +542,7 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 
 		if (filter_merge_checkpoint_load(obj, &merge,
 				&ckpt_min_cycles, ckpt_path) == 0) {
+			merge.max_mem_bytes = merge_ram_budget;
 			if (target_density != 0)
 				merge.target_density = target_density;
 			if (filter_merge_full(obj, &merge,
@@ -599,7 +607,7 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 		if (num_densities <= 1) {
 			if ((relations_needed = do_merge(obj, &filter,
 							&merge, target_density,
-							ckpt_path, 1)) > 0)
+							merge_ram_budget, ckpt_path, 1)) > 0)
 				goto finished;
 		}
 		else {
@@ -607,7 +615,8 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 			   across the densities */
 
 			relations_needed = do_merge_multi(obj, &filter,
-						target_densities, num_densities);
+						target_densities, num_densities,
+						merge_ram_budget);
 			if (relations_needed > 0)
 				goto finished;
 			get_filter_tmp_name(obj, lp_filename,
@@ -647,14 +656,15 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 				filter_read_lp_file(obj, &filter, 0);
 				if ((relations_needed = do_merge(obj, &filter,
 							&merge, target_density,
-							ckpt_path, 1)) > 0) {
+							merge_ram_budget, ckpt_path, 1)) > 0) {
 					goto finished;
 				}
 			}
 			else {
 				filter_read_lp_file(obj, &filter, 0);
 				relations_needed = do_merge_multi(obj, &filter,
-						target_densities, num_densities);
+						target_densities, num_densities,
+						merge_ram_budget);
 				if (relations_needed > 0)
 					goto finished;
 				get_filter_tmp_name(obj, lp_filename,
@@ -677,7 +687,8 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 				if ((relations_needed = do_partial_filtering(obj,
 							&filter, &merge, entries_r,
 							entries_a, target_density,
-							max_weight, ckpt_path)) > 0) {
+							max_weight, merge_ram_budget,
+							ckpt_path)) > 0) {
 					goto finished;
 				}
 			}
@@ -701,7 +712,7 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 					{
 						uint32 dn = do_partial_filtering(obj, &filter, &merge,
 								entries_r, entries_a, target_densities[d],
-								max_weight, NULL);
+								max_weight, merge_ram_budget, NULL);
 						if (dn > 0) {
 
 							/* as above: nothing downstream frees these */

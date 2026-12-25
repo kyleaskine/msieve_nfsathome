@@ -328,9 +328,10 @@ typedef struct {
 	uint32 *list;          /* list of offsets into an array of relations */
 } la_cycle_t;
 
-/* A column of the matrix */
+/* A column of the matrix (sized with generous headroom above
+   MAX_RELSET_SIZE = 64; must remain well below FILE_CACHE_WORDS) */
 
-#define MAX_COL_IDEALS 1000
+#define MAX_COL_IDEALS 3072
 
 typedef struct {
 	uint32 *data;		/* The list of occupied rows in this column */

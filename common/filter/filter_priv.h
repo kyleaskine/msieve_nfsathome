@@ -217,7 +217,7 @@ typedef struct ideal_set_t {
 
 /* relation sets with more than this many relations are deleted */
 
-#define MAX_RELSET_SIZE 28
+#define MAX_RELSET_SIZE 64
 
 /* check relations array for errors */
 

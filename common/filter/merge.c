@@ -664,14 +664,36 @@ static int32 merge_full_core(msieve_obj *obj, merge_t *merge,
 	int32 status = 0;
 	merge_spare_t spare_log;
 	uint32 spare, worst_loss;
+	uint64 ram_budget;
+	uint64 bury_threshold;
+	size_t fixed_bytes;
+	uint32 should_bury = 0;
+	uint32 bury_logged = 0;
 
 	memset(&spare_log, 0, sizeof(spare_log));
 	*num_early = 0;
 	logprintf(obj, "commencing full merge\n");
 
+	ram_budget = merge->max_mem_bytes ?
+			merge->max_mem_bytes : get_avail_ram_size();
+	bury_threshold = ram_budget / 2;
+	if (ram_budget == 0) {
+		should_bury = 1;
+		logprintf(obj, "merge RAM budget unknown; "
+				"inactive-ideal burying enabled\n");
+	}
+	else {
+		logprintf(obj, "merge bury threshold: %.1f MB "
+				"(50%% of %.1f MB budget)\n",
+				(double)bury_threshold / 1048576,
+				(double)ram_budget / 1048576);
+	}
+
 	relset_array = merge->relset_array;
 	num_relsets = merge->num_relsets;
 	num_ideals = merge->num_ideals;
+	fixed_bytes = (size_t)num_relsets * sizeof(relation_set_t) +
+		      (size_t)num_ideals * sizeof(ideal_set_t);
 
 	/* initialize; all ideals start off inactive */
 
@@ -679,6 +701,8 @@ static int32 merge_full_core(msieve_obj *obj, merge_t *merge,
 	merge_aux_init(aux, merge->data_pool);
 	heap_init(&active_heap);
 	heap_init(&inactive_heap);
+	active_heap.use_fillin_key = 1;
+	inactive_heap.use_fillin_key = 1;
 	ideal_list_init(&ideal_list, num_ideals, 0, merge->data_pool);
 	matrix_weight_init(&mat_weight);
 
@@ -779,22 +803,47 @@ static int32 merge_full_core(msieve_obj *obj, merge_t *merge,
 				}
 			}
 
-			/* give up trying to merge a few of the heaviest
-			   unmerged ideals. This makes the final matrix
-			   somewhat more dense than it has to be, but
-			   saves a great deal of memory as the merge
-			   phase progresses */
+			/* bury a few of the heaviest unmerged ideals only
+			   when merge memory approaches the RAM budget.
+			   Burying permanently prevents those ideals from
+			   cancelling or merging later, so skipping it when
+			   RAM is plentiful produces smaller matrices while
+			   preserving the OOM safeguard on tight-RAM runs.
+			   Pool slab + external bytes are tracked in O(1),
+			   so we check at every pause with zero scan cost. */
 
-			for (i = 0; i < 500; i++) {
+			if (ram_budget == 0 || merge->data_pool == NULL) {
+				should_bury = 1;
+			}
+			else {
+				size_t cur_mem = fixed_bytes +
+					merge_mem_pool_bytes(merge->data_pool) +
+					((size_t)active_heap.num_bins +
+					 inactive_heap.num_bins) *
+					sizeof(ideal_set_t);
+				should_bury = (cur_mem >= bury_threshold);
+				if (should_bury && !bury_logged) {
+					logprintf(obj, "merge memory %.1f MB reached "
+						"bury threshold %.1f MB; enabling "
+						"inactive-ideal burying\n",
+						(double)cur_mem / 1048576,
+						(double)bury_threshold / 1048576);
+					bury_logged = 1;
+				}
+			}
 
-				ideal = heap_remove_worst(&inactive_heap,
-							&ideal_list);
-				if (ideal == (uint32)(-1))
-					break;
+			if (should_bury) {
+				for (i = 0; i < 500; i++) {
 
-				bury_inactive_ideal(relset_array,
-							&ideal_list, ideal);
-				min_cycles++;
+					ideal = heap_remove_worst(&inactive_heap,
+								&ideal_list);
+					if (ideal == (uint32)(-1))
+						break;
+
+					bury_inactive_ideal(relset_array,
+								&ideal_list, ideal);
+					min_cycles++;
+				}
 			}
 
 			/* we cannot form more cycles, so transfer a

@@ -21,7 +21,12 @@ $Id$
 extern "C" {
 #endif
 
-#define MERGE_MAX_OBJECTS 500
+#define MERGE_MAX_OBJECTS 2048
+
+/* the largest number of relation sets to be merged
+   via the spanning tree algorithm */
+
+#define SPANNING_TREE_MAX_RELSETS 20
 
 /* Small variable-length arrays dominate merge allocation counts at very
    large scale.  Keep them in size-class slabs instead of issuing one
@@ -30,6 +35,7 @@ typedef struct merge_mem_pool_t merge_mem_pool_t;
 
 merge_mem_pool_t *merge_mem_pool_create(void);
 void merge_mem_pool_destroy(merge_mem_pool_t *pool);
+size_t merge_mem_pool_bytes(const merge_mem_pool_t *pool);
 uint32 *merge_mem_alloc(merge_mem_pool_t *pool, uint32 words);
 uint32 *merge_mem_realloc(merge_mem_pool_t *pool, uint32 *ptr,
 			uint32 old_words, uint32 new_words);
@@ -54,13 +60,13 @@ typedef struct {
 	merge_mem_pool_t *data_pool;
 	relation_set_t *tmp_relsets;   /* relation sets in the current group */
 	uint32 *tmp_relset_idx;        /* offsets into the main relset array */
-	relation_set_t tmp_relsets2[MERGE_MAX_OBJECTS];  /* small spanning-tree
-							    scratch array */
+	relation_set_t tmp_relsets2[SPANNING_TREE_MAX_RELSETS]; /* small spanning-tree
+								   scratch array */
 	uint32 tmp_relations[MERGE_MAX_OBJECTS]; /* scratch buffer for
 						    merging relation numbers
 						    from 2 relsets */
-	uint32 tmp_ideals[MERGE_MAX_OBJECTS]; /* scratch array for merging
-						 ideals from two relsets */
+	uint32 tmp_ideals[MERGE_MAX_OBJECTS + 2]; /* scratch array for merging
+						     ideals from two relsets */
 } merge_aux_t;
 
 void merge_aux_init(merge_aux_t *aux, merge_mem_pool_t *data_pool);
@@ -98,6 +104,8 @@ typedef struct {
 	uint32 worst_bin;   /* index into hashtable of the worst entry in
 			       the priority queue (= -1 if empty) */
 	uint32 num_ideals;  /* number of ideals in the priority queue */
+	uint32 use_fillin_key; /* 1 = net-fill-in key (full merge),
+				  0 = original Markowitz key (cycle opt) */
 } heap_t;
 
 void heap_init(heap_t *heap);
@@ -160,11 +168,6 @@ void bury_inactive_ideal(relation_set_t *relset_array,
 
 size_t get_merge_memuse(relation_set_t *relsets, uint32 num_relsets,
 			ideal_list_t *ideal_list);
-
-/* the largest number of relation sets to be merged
-   via the spanning tree algorithm */
-
-#define SPANNING_TREE_MAX_RELSETS 20
 
 /* functions for merging relation sets */
 

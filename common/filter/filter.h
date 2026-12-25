@@ -100,10 +100,9 @@ typedef struct {
 /* num_active_ideals shares its uint16 with the payload-pool class, which
    preserves the historical 16-byte relation_set_t while allowing pooled
    payloads to retain their original allocation class when inactive ideals
-   are buried. The full merge never permits 500 or more objects in a
-   relation set, but the relation sets the 2-way merge hands it carry up to
-   MAX_2WAY_IDEALS - 1 = 999 large ideals, all of which can start out
-   active, so the count gets 11 bits (up to 2047) and the class the top 5 */
+   are buried. The full merge rejects merged ideal lists at or above
+   MERGE_MAX_OBJECTS (2048), so the active count fits in 11 bits (up to
+   2047) and the pool class takes the top 5 */
 #define RELSET_ACTIVE_BITS 11
 #define RELSET_ACTIVE_MASK ((uint16)0x07ffU)
 #define RELSET_ALLOC_SHIFT RELSET_ACTIVE_BITS
@@ -149,6 +148,7 @@ typedef struct {
 	double target_density;        /* target number of nonzeros per cycle */
 	double avg_cycle_weight;      /* the avg number of nonzeros per cycle */
 	uint32 max_relations;         /* largest relations in a relation set */
+	uint64 max_mem_bytes;         /* RAM budget for full merge (0 = auto) */
 	relation_set_t *relset_array; /* current list of relation sets */
 	struct merge_mem_pool_t *data_pool; /* pooled storage for relation/ideal lists */
 } merge_t;

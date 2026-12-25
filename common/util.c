@@ -522,14 +522,111 @@ uint64 get_ram_size(void) {
 	return tmp.ullTotalPhys;
 
 #elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
-	int page_size = sysconf(_SC_PAGESIZE);
-	int num_pages = sysconf(_SC_PHYS_PAGES);
+	long page_size = sysconf(_SC_PAGESIZE);
+	long num_pages = sysconf(_SC_PHYS_PAGES);
 
-	if (page_size < 0 || num_pages < 0)
+	if (page_size <= 0 || num_pages <= 0)
 		return 0;
 	return (uint64)page_size * (uint64)num_pages;
 #else
 
+	return 0;
+#endif
+}
+
+/*--------------------------------------------------------------------*/
+uint64 get_avail_ram_size(void) {
+
+#if defined(WIN32)
+	MEMORYSTATUS tmp;
+
+	tmp.dwLength = sizeof(MEMORYSTATUS);
+	GlobalMemoryStatus(&tmp);
+
+	return tmp.dwAvailPhys;
+
+#elif defined(_WIN64)
+	MEMORYSTATUSEX tmp;
+
+	tmp.dwLength = sizeof(MEMORYSTATUSEX);
+	if (GlobalMemoryStatusEx(&tmp) == FALSE)
+		return 0;
+
+	return tmp.ullAvailPhys;
+
+#elif defined(__linux__)
+	uint64 avail = 0;
+	FILE *fp = fopen("/proc/meminfo", "r");
+
+	if (fp != NULL) {
+		char line[128];
+		uint64 mem_avail_kb = 0, mem_free_kb = 0;
+		uint64 buffers_kb = 0, cached_kb = 0;
+		int have_avail = 0;
+
+		while (fgets(line, sizeof(line), fp) != NULL) {
+			unsigned long long val = 0;
+			if (sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
+				mem_avail_kb = (uint64)val;
+				have_avail = 1;
+				break;
+			}
+			if (sscanf(line, "MemFree: %llu kB", &val) == 1)
+				mem_free_kb = (uint64)val;
+			else if (sscanf(line, "Buffers: %llu kB", &val) == 1)
+				buffers_kb = (uint64)val;
+			else if (sscanf(line, "Cached: %llu kB", &val) == 1)
+				cached_kb = (uint64)val;
+		}
+		fclose(fp);
+		if (have_avail)
+			avail = mem_avail_kb * 1024ULL;
+		else if (mem_free_kb + buffers_kb + cached_kb > 0)
+			avail = (mem_free_kb + buffers_kb + cached_kb) * 1024ULL;
+	}
+#if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+	if (avail == 0) {
+		long page_size = sysconf(_SC_PAGESIZE);
+		long num_pages = sysconf(_SC_AVPHYS_PAGES);
+		if (page_size > 0 && num_pages > 0)
+			avail = (uint64)page_size * (uint64)num_pages;
+	}
+#endif
+	/* Respect a finite cgroup v2 memory limit when present */
+	{
+		FILE *fmax = fopen("/sys/fs/cgroup/memory.max", "r");
+		if (fmax != NULL) {
+			char buf[64];
+			unsigned long long cg_max = 0;
+			if (fgets(buf, sizeof(buf), fmax) != NULL &&
+			    sscanf(buf, "%llu", &cg_max) == 1 && cg_max > 0) {
+				uint64 cg_avail = (uint64)cg_max;
+				FILE *fcur = fopen("/sys/fs/cgroup/memory.current", "r");
+				if (fcur != NULL) {
+					unsigned long long cg_cur = 0;
+					if (fgets(buf, sizeof(buf), fcur) != NULL &&
+					    sscanf(buf, "%llu", &cg_cur) == 1) {
+						cg_avail = (cg_cur < cg_max) ?
+							(uint64)(cg_max - cg_cur) : 1;
+					}
+					fclose(fcur);
+				}
+				if (avail == 0 || cg_avail < avail)
+					avail = cg_avail;
+			}
+			fclose(fmax);
+		}
+	}
+	return avail;
+
+#elif defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+	long page_size = sysconf(_SC_PAGESIZE);
+	long num_pages = sysconf(_SC_AVPHYS_PAGES);
+
+	if (page_size <= 0 || num_pages <= 0)
+		return 0;
+	return (uint64)page_size * (uint64)num_pages;
+#else
 	return 0;
 #endif
 }

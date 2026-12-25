@@ -75,13 +75,16 @@ $Id$
 	   (large) amount.
 
 	   A recent development on the scoring of cliques is due to
-	   Cyril Bouvier (http://hal.inria.fr/hal-00734654): if an ideal
-	   occurs n times in the dataset and m times in a clique, then
-	   the weight of the clique is the sum of m/n for each of the
-	   ideals of weight > 2. This actually produces slightly
-	   worse results at the end of the clique removal compared to
-	   Cavallar's weight function, but produces slightly smaller
-	   matrices (2-3% smaller) at the end of the merge phase.
+	   Cyril Bouvier (http://hal.inria.fr/hal-00734654): scoring a
+	   clique by the inverse degrees of its non-clique ideals rather
+	   than raw relation count produces smaller matrices after the
+	   merge phase. Weighting each occurrence of a degree-d (>2)
+	   ideal by 1/d^2 plus an empirically tuned relation-weight
+	   penalty (0.002 * gf2_factors) per relation, paired with
+	   finer passes (at most ~5% of remaining excess per pass,
+	   capped at 2M cliques/pass), concentrates pruning on low-
+	   degree ideals and dense relations, consistently reducing
+	   final matrix size and weight on real NFS datasets.
 
 	   The clique processing here locates all of the cliques in a
 	   list of NFS relations, saves a bunch of the heaviest ones,
@@ -440,6 +443,8 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 				/* relation seen for the first time;
 				   look for clique ideals it contains */
 
+				clique_score += 0.002f * (float)r->gf2_factors;
+
 				for (j = 0; j < r->ideal_count; j++) {
 					uint32 new_ideal = r->ideal_list[j];
 					ideal_map_t *map = ideal_map+new_ideal;
@@ -448,8 +453,9 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 					   to the score of the clique */
 
 					if (!ideal_map_is_clique(map)) {
-						clique_score += 1.0 /
-							ideal_map_payload(map);
+						float inv = 1.0f /
+							(float)ideal_map_payload(map);
+						clique_score += inv * inv;
 						continue;
 					}
 
@@ -598,7 +604,7 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 		num_delete = (uint32)next_delete;
 	}
 
-	if (i > 8000) {
+	if (i > 100) {
 		logprintf(obj, "removing %u relations and %u ideals in %u cliques\n",
 				num_delete, num_ideals_delete, i);
 		delete_relations(filter, delete_bitmap, num_delete);
@@ -618,15 +624,18 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 /*--------------------------------------------------------------------*/
 void filter_purge_cliques(msieve_obj *obj, filter_t *filter) {
 
-	uint32 clique_heap_size;
 	uint32 max_clique_relations = 2;
+	uint64 init_excess;
+	uint64 min_batch;
 
 	/* iteratively delete cliques until there are
 	   just enough excess relations for the merge
-	   phase to run. We choose the number of cliques
-	   to delete so that there are always several
-	   passes to perform, allowing us to discover new
-	   cliques to prune */
+	   phase to run. Deleting at most ~5% of the remaining
+	   excess per pass (floored at min(init_excess / 40, 2M)
+	   so tail passes do not spin, capped at 2M cliques/pass
+	   to bound heap memory, and capped at remaining excess
+	   on final passes) keeps ideal degrees fresh across
+	   both mid-size and large jobs */
 
 	{
 		uint64 excess = (uint64)filter->num_relations;
@@ -634,15 +643,14 @@ void filter_purge_cliques(msieve_obj *obj, filter_t *filter) {
 				filter->target_excess + 100;
 		if (excess <= required)
 			return;
-		excess -= (uint64)filter->num_ideals + filter->target_excess;
-		clique_heap_size = (uint32)(excess / 2);
+		init_excess = excess - ((uint64)filter->num_ideals +
+				filter->target_excess);
 	}
-	if (clique_heap_size > 5000000)
-		clique_heap_size = 2000000;
-	else if (clique_heap_size > 2000000)
-		clique_heap_size = 1000000;
-	else
-		clique_heap_size = MIN(clique_heap_size, 400000);
+	min_batch = init_excess / 40;
+	if (min_batch < 1000)
+		min_batch = 1000;
+	if (min_batch > 2000000)
+		min_batch = 2000000;
 
 	/* iteratively delete relations containing ideals
 	   appearing in exactly max_clique_relations relations */
@@ -651,7 +659,14 @@ void filter_purge_cliques(msieve_obj *obj, filter_t *filter) {
 			(uint64)filter->num_ideals + filter->target_excess + 100) {
 		uint64 excess = (uint64)filter->num_relations -
 				filter->num_ideals - filter->target_excess;
-		if (purge_cliques_core(obj, filter, clique_heap_size,
+		uint64 pass_heap = excess / 20;
+		if (pass_heap < min_batch)
+			pass_heap = min_batch;
+		if (pass_heap > 2000000)
+			pass_heap = 2000000;
+		if (pass_heap > excess)
+			pass_heap = excess;
+		if (purge_cliques_core(obj, filter, (uint32)pass_heap,
 				max_clique_relations, excess) == 0) {
 			break;
 		}
