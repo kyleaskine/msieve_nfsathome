@@ -12,6 +12,9 @@ benefit from your work.
 $Id$
 --------------------------------------------------------------------*/
 
+#ifdef HAVE_OMP
+#include <omp.h>
+#endif
 #include "filter_priv.h"
 
 	/* Perform the clique removal phase of NFS filtering. This
@@ -113,28 +116,48 @@ $Id$
 	   the better the final matrix will turn out to be.
 
 	   The above explanation applies to cliques containing ideals
-	   that appear in exactly two relations. When there is a really
-	   huge amount of initial excess, it is possible for the cliques
-	   to run out before the excess does :) To deal with this situation,
-	   this code is generalized to find cliques with ideals
-	   of weight > 2. This is not ordinarily a good idea, but when
-	   there are no weight-2 ideals and there is still excess to burn,
-	   it is the best algorithm available for continuing to prune
-	   relations */
+	   that appear in exactly two relations. While purge_cliques_core()
+	   accepts a general max_clique_relations bound, filter_purge_cliques()
+	   runs only weight-2 cliques and stops once those run out. */
 
 /* representation of one clique */
 
+#define CLIQUE_INLINE_RELS 4
+
 typedef struct {
 	uint16 num_relations;       /* number of relations in clique */
-	uint16 num_ideals;          /* number of weight-2 ideals in clique */
+	uint16 num_ideals;          /* number of clique ideals in clique */
 	float score;                /* measure of how 'heavy' the clique is
 				       (higher implies heavier) */
-	uint32 *relation_index;     /* dense relation IDs in this clique */
+	uint32 min_ideal;           /* smallest clique ideal ID (canonical root
+				       and deterministic tie-breaker) */
+	union {
+		uint32 inline_rels[CLIQUE_INLINE_RELS];
+		uint32 *heap_rels;
+	} rels;
 } clique_t;
 
-/*--------------------------------------------------------------------*/
+static INLINE uint32 *clique_rels_ptr(clique_t *c) {
+	return (c->num_relations <= CLIQUE_INLINE_RELS) ?
+			c->rels.inline_rels : c->rels.heap_rels;
+}
 
-/* boilerplate code for managing a heap of cliques */
+static INLINE void clique_free_rels(clique_t *c) {
+	if (c->num_relations > CLIQUE_INLINE_RELS)
+		free(c->rels.heap_rels);
+}
+
+/* Strict total order so multi-threaded runs select identical top-K sets
+   regardless of thread scheduling. Higher score wins; ties break toward
+   smaller canonical root ideal ID. */
+static INLINE int clique_is_better(float score_a, uint32 root_a,
+				float score_b, uint32 root_b) {
+	return (score_a > score_b) ||
+		(score_a == score_b && root_a < root_b);
+}
+
+/*--------------------------------------------------------------------*/
+/* boilerplate code for managing a min-heap of top-K cliques */
 
 #define HEAP_SWAP(a,b) { tmp = a; a = b; b = tmp; }
 #define HEAP_PARENT(i)  (((i)-1) >> 1)
@@ -145,19 +168,25 @@ static void heapify(clique_t *h, uint32 index, uint32 size) {
 
 	uint32 c;
 	clique_t tmp;
-	for (c = HEAP_LEFT(index); c < (size-1);
+	if (size <= 1)
+		return;
+	for (c = HEAP_LEFT(index); c < (size - 1);
 			index = c, c = HEAP_LEFT(index)) {
 
-		if( h[c].score > h[c+1].score )
+		if (clique_is_better(h[c].score, h[c].min_ideal,
+				     h[c+1].score, h[c+1].min_ideal))
 			c++;
 
-		if( h[index].score > h[c].score ) {
+		if (clique_is_better(h[index].score, h[index].min_ideal,
+				     h[c].score, h[c].min_ideal)) {
 			HEAP_SWAP(h[index], h[c]);
 		}
 		else
 			return;
 	}
-	if (c == (size-1) && h[index].score > h[c].score) {
+	if (c == (size - 1) &&
+	    clique_is_better(h[index].score, h[index].min_ideal,
+			     h[c].score, h[c].min_ideal)) {
 		HEAP_SWAP(h[index], h[c]);
 	}
 }
@@ -165,20 +194,217 @@ static void heapify(clique_t *h, uint32 index, uint32 size) {
 static void make_heap(clique_t *h, uint32 size) {
 
 	uint32 i;
-	for (i = HEAP_PARENT(size); i; i--)
-		heapify(h, i-1, size);
+	for (i = size / 2; i; i--)
+		heapify(h, i - 1, size);
 }
 
 /*--------------------------------------------------------------------*/
 static int compare_score_descending(const void *x, const void *y) {
-	clique_t *xx = (clique_t *)x;
-	clique_t *yy = (clique_t *)y;
+	const clique_t *xx = (const clique_t *)x;
+	const clique_t *yy = (const clique_t *)y;
 
 	if (xx->score > yy->score)
 		return -1;
 	if (xx->score < yy->score)
 		return 1;
+	if (xx->min_ideal < yy->min_ideal)
+		return -1;
+	if (xx->min_ideal > yy->min_ideal)
+		return 1;
 	return 0;
+}
+
+/*--------------------------------------------------------------------*/
+/* Tiny generation-stamped open-addressing uint32 hash set used by a
+   thread's BFS only when a component grows beyond 16 nodes. Small
+   cliques (the common case, averaging ~3 relations) use linear scans
+   in L1 cache with zero hash-table traffic. */
+
+#define CLIQUE_SMALL_LINEAR 16
+
+typedef struct {
+	uint32 *keys;
+	uint32 *gens;
+	uint32 mask;
+	uint32 gen;
+	uint32 used;
+} local_hash_t;
+
+static void local_hash_init(local_hash_t *ht) {
+	uint32 cap = 64;
+	ht->keys = (uint32 *)xmalloc((size_t)cap * sizeof(uint32));
+	ht->gens = (uint32 *)xcalloc((size_t)cap, sizeof(uint32));
+	ht->mask = cap - 1;
+	ht->gen = 0;
+	ht->used = 0;
+}
+
+static void local_hash_free(local_hash_t *ht) {
+	free(ht->keys);
+	free(ht->gens);
+	memset(ht, 0, sizeof(*ht));
+}
+
+static void local_hash_grow(local_hash_t *ht) {
+	uint32 old_cap = ht->mask + 1;
+	uint32 new_cap = old_cap * 2;
+	uint32 new_mask = new_cap - 1;
+	uint32 *new_keys = (uint32 *)xmalloc((size_t)new_cap * sizeof(uint32));
+	uint32 *new_gens = (uint32 *)xcalloc((size_t)new_cap, sizeof(uint32));
+	uint32 gen = ht->gen;
+	uint32 i;
+
+	for (i = 0; i < old_cap; i++) {
+		if (ht->gens[i] == gen) {
+			uint32 k = ht->keys[i];
+			uint32 pos = (k * 2654435761U) & new_mask;
+			while (new_gens[pos] == gen)
+				pos = (pos + 1) & new_mask;
+			new_keys[pos] = k;
+			new_gens[pos] = gen;
+		}
+	}
+	free(ht->keys);
+	free(ht->gens);
+	ht->keys = new_keys;
+	ht->gens = new_gens;
+	ht->mask = new_mask;
+}
+
+static void local_hash_reset(local_hash_t *ht, const uint32 *seed, uint32 count) {
+	uint32 i;
+	ht->gen++;
+	if (ht->gen == 0) {
+		memset(ht->gens, 0, (size_t)(ht->mask + 1) * sizeof(uint32));
+		ht->gen = 1;
+	}
+	ht->used = 0;
+	for (i = 0; i < count; i++) {
+		uint32 k = seed[i];
+		uint32 pos;
+		if (ht->used * 2 >= ht->mask)
+			local_hash_grow(ht);
+		pos = (k * 2654435761U) & ht->mask;
+		while (ht->gens[pos] == ht->gen) {
+			if (ht->keys[pos] == k)
+				break;
+			pos = (pos + 1) & ht->mask;
+		}
+		if (ht->gens[pos] != ht->gen) {
+			ht->keys[pos] = k;
+			ht->gens[pos] = ht->gen;
+			ht->used++;
+		}
+	}
+}
+
+/* Returns 1 if k was already present, 0 if newly inserted. */
+static INLINE int local_hash_insert(local_hash_t *ht, uint32 k) {
+	uint32 pos;
+	if (ht->used * 2 >= ht->mask)
+		local_hash_grow(ht);
+	pos = (k * 2654435761U) & ht->mask;
+	while (ht->gens[pos] == ht->gen) {
+		if (ht->keys[pos] == k)
+			return 1;
+		pos = (pos + 1) & ht->mask;
+	}
+	ht->keys[pos] = k;
+	ht->gens[pos] = ht->gen;
+	ht->used++;
+	return 0;
+}
+
+/*--------------------------------------------------------------------*/
+/* Thread-local candidate batch flushed periodically into the global
+   top-K heap under a single critical section. */
+
+#define CLIQUE_BATCH_CAP 2048
+#define CLIQUE_BATCH_RELS_FLUSH 65536
+
+typedef struct {
+	uint16 num_relations;
+	uint16 num_ideals;
+	float score;
+	uint32 min_ideal;
+	uint32 rel_off;
+} clique_cand_t;
+
+static void flush_clique_batch(clique_t *clique_heap, uint32 *num_clique_ptr,
+			uint32 clique_heap_size, float *global_min_score,
+			const clique_cand_t *cands, uint32 num_cands,
+			const uint32 *cand_rels) {
+	uint32 c;
+	uint32 num_clique = *num_clique_ptr;
+
+	for (c = 0; c < num_cands; c++) {
+		const clique_cand_t *cand = cands + c;
+		clique_t *dst;
+		uint32 *dst_rels;
+
+		if (num_clique < clique_heap_size) {
+			dst = clique_heap + num_clique;
+		}
+		else if (!clique_is_better(cand->score, cand->min_ideal,
+					   clique_heap[0].score,
+					   clique_heap[0].min_ideal)) {
+			continue;
+		}
+		else {
+			dst = clique_heap;
+			clique_free_rels(dst);
+		}
+
+		dst->num_relations = cand->num_relations;
+		dst->num_ideals = cand->num_ideals;
+		dst->score = cand->score;
+		dst->min_ideal = cand->min_ideal;
+		if (cand->num_relations <= CLIQUE_INLINE_RELS) {
+			dst_rels = dst->rels.inline_rels;
+		}
+		else {
+			dst->rels.heap_rels = (uint32 *)xmalloc(
+					(size_t)cand->num_relations * sizeof(uint32));
+			dst_rels = dst->rels.heap_rels;
+		}
+		memcpy(dst_rels, cand_rels + cand->rel_off,
+				(size_t)cand->num_relations * sizeof(uint32));
+
+		if (num_clique < clique_heap_size) {
+			num_clique++;
+			if (num_clique == clique_heap_size) {
+				make_heap(clique_heap, clique_heap_size);
+#ifdef HAVE_OMP
+#pragma omp atomic write
+#endif
+				*global_min_score = clique_heap[0].score;
+			}
+		}
+		else {
+			heapify(clique_heap, 0, clique_heap_size);
+#ifdef HAVE_OMP
+#pragma omp atomic write
+#endif
+			*global_min_score = clique_heap[0].score;
+		}
+	}
+	*num_clique_ptr = num_clique;
+}
+
+/*--------------------------------------------------------------------*/
+static double inv_deg_sq_lut[256];
+static int inv_deg_sq_ready = 0;
+
+static void init_inv_deg_sq_lut(void) {
+	uint32 d;
+	if (inv_deg_sq_ready)
+		return;
+	inv_deg_sq_lut[0] = 0.0;
+	for (d = 1; d < 256; d++) {
+		double inv = 1.0 / (double)d;
+		inv_deg_sq_lut[d] = inv * inv;
+	}
+	inv_deg_sq_ready = 1;
 }
 
 /*--------------------------------------------------------------------*/
@@ -200,29 +426,27 @@ void check_relations_array(filter_t *filter, uint32 location) {
         num_ideals = filter->num_ideals;
 
         for (i = 0; i < num_relations; i++) {
-				if (curr_relation != filter->relation_ptr[i]) badrel = 1;
-            	for (j = 0; j < curr_relation->ideal_count; j++) {
-                	ideal = curr_relation->ideal_list[j];
-                if (ideal >= num_ideals) badrel = 1;
-            	}
-	    	if (badrel == 1) {
-                	printf("Loc %u: bad relation %u of %u, num_ideals is %u\n",
-                        	location, i, num_relations, num_ideals);
-                	printf("rel_index: %u, ideal_count: %hhu, gf2_factors: %hhu, connected: %hhu\nIdeals: ",
-                        	curr_relation->rel_index, curr_relation->ideal_count, curr_relation->gf2_factors, curr_relation->connected);
-                	for (j = 0; j < curr_relation->ideal_count; j++)
-                        	printf("%u, ", curr_relation->ideal_list[j]);
-                	printf("\n");
+		if (curr_relation != filter->relation_ptr[i]) badrel = 1;
+		for (j = 0; j < curr_relation->ideal_count; j++) {
+			ideal = curr_relation->ideal_list[j];
+			if (ideal >= num_ideals) badrel = 1;
+		}
+		if (badrel == 1) {
+			printf("Loc %u: bad relation %u of %u, num_ideals is %u\n",
+				location, i, num_relations, num_ideals);
+			printf("rel_index: %u, ideal_count: %hhu, gf2_factors: %hhu, connected: %hhu\nIdeals: ",
+				curr_relation->rel_index, curr_relation->ideal_count, curr_relation->gf2_factors, curr_relation->connected);
+			for (j = 0; j < curr_relation->ideal_count; j++)
+				printf("%u, ", curr_relation->ideal_list[j]);
+			printf("\n");
 			badrel = 0;
 			num_bad++;
 		}
-            	curr_relation = next_relation_ptr(curr_relation);
+		curr_relation = next_relation_ptr(curr_relation);
         }
 
 	if (num_bad > 0) printf("Found %u bad relations in array.\n", num_bad);
 	fflush(stdout);
-
-        return;
 }
 
 /*--------------------------------------------------------------------*/
@@ -246,15 +470,13 @@ static uint32 delete_relations(filter_t *filter,
             removed++;
         }
         else {
-            uint8 curr_num_ideals = curr_relation->ideal_count;
-            uint32 k;
             filter->relation_ptr[new_rels++] = old_relation;
-            old_relation->rel_index = curr_relation->rel_index;
-            old_relation->gf2_factors = curr_relation->gf2_factors;
+            if (old_relation != curr_relation) {
+                size_t bytes = (size_t)((uint8 *)next_relation -
+                        (uint8 *)curr_relation);
+                memmove(old_relation, curr_relation, bytes);
+            }
             old_relation->connected = 0;
-            old_relation->ideal_count = curr_num_ideals;
-            for (k = 0; k < curr_num_ideals; k++)
-                old_relation->ideal_list[k] = curr_relation->ideal_list[k];
             old_relation = next_relation_ptr(old_relation);
         }
         curr_relation = next_relation;
@@ -273,6 +495,13 @@ static uint32 delete_relations(filter_t *filter,
 }
 
 /*--------------------------------------------------------------------*/
+/* Pack (offset, count) of each clique ideal's flat CSR slice in
+   ideal_map_t's 62-bit payload: high 48 bits = offset in rev_rel_idx[],
+   low 14 bits = entry count (also serves as atomic fill cursor). */
+#define CLIQUE_REV_COUNT_BITS 14
+#define CLIQUE_REV_COUNT_MASK ((1ULL << CLIQUE_REV_COUNT_BITS) - 1)
+#define CLIQUE_REV_MAX_OFFSET (IDEAL_MAP_PAYLOAD_MASK >> CLIQUE_REV_COUNT_BITS)
+
 static uint32 purge_cliques_core(msieve_obj *obj,
 				filter_t *filter,
 				uint32 clique_heap_size,
@@ -283,7 +512,6 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 	ideal_map_t *ideal_map;
 	relation_ideal_t *relation_array;
 	relation_ideal_t **relation_ptr;
-	relation_ideal_t *curr_relation;
 	uint32 num_relations;
 	uint32 num_ideals;
 	uint32 num_ideals_delete;
@@ -295,274 +523,448 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 	uint32 max_rel_index;
 	uint64 excess_budget;
 
-	ideal_relation_list_t reverse_list;
-
-	uint32 *clique_relations;
-	uint32 num_clique_relations;
-	size_t num_clique_relations_alloc;
-
-	uint32 *clique_ideals;
-	uint32 num_clique_ideals;
-	size_t num_clique_ideals_alloc;
+	uint32 *rev_rel_idx = NULL;
+	uint64 total_rev_entries = 0;
+	int use_word_off = 1;
+	float global_min_score = -1.0f;
 
 	relation_array = filter->relation_array;
 	relation_ptr = filter->relation_ptr;
 	num_relations = filter->num_relations;
 	num_ideals = filter->num_ideals;
-	if (clique_heap_size == 0 || num_relations == 0)
+	if (clique_heap_size == 0 || num_relations == 0 || num_ideals == 0)
 		return 0;
-	max_rel_index = 0;
-	for (i = 0; i < num_relations; i++)
-		max_rel_index = MAX(max_rel_index, relation_ptr[i]->rel_index);
+	if (max_clique_relations > CLIQUE_REV_COUNT_MASK) {
+		logprintf(obj, "error: max_clique_relations exceeds CSR count range\n");
+		exit(-1);
+	}
 	excess_budget = num_excess_relations;
+	init_inv_deg_sq_lut();
 
-	/* set up the hashtable for ideal counts */
+	/* set up the ideal frequency / CSR map */
 
 	ideal_map = (ideal_map_t *)xcalloc((size_t)num_ideals,
 					sizeof(ideal_map_t));
 
-	/* set up structure for linked lists of clique relations */
+	/* count ideal occurrences, find max_rel_index, and verify whether
+	   every relation's uint32-word offset from relation_array fits in
+	   32 bits (allowing BFS to skip relation_ptr[] indirection) */
 
-	ideal_relation_list_init(&reverse_list);
-
-	/* count the number of times each ideal occurs in relations */
-
-#pragma omp parallel for private(j, curr_relation)
-	for (i = 0; i < num_relations; i++) {
-		curr_relation = relation_ptr[i];
-		curr_relation->connected = 0;
-		for (j = 0; j < curr_relation->ideal_count; j++) {
-			uint32 ideal = curr_relation->ideal_list[j];
+	max_rel_index = 0;
+#ifdef HAVE_OMP
+#pragma omp parallel
+#endif
+	{
+		uint32 local_max = 0;
+		int local_word_ok = 1;
+		int64 ri;
+#ifdef HAVE_OMP
+#pragma omp for schedule(static)
+#endif
+		for (ri = 0; ri < (int64)num_relations; ri++) {
+			relation_ideal_t *r = relation_ptr[ri];
+			uint32 k;
+			if (r->rel_index > local_max)
+				local_max = r->rel_index;
+			if (local_word_ok) {
+				if (r < relation_array) {
+					local_word_ok = 0;
+				}
+				else {
+					size_t byte_off = (size_t)((uint8 *)r -
+							(uint8 *)relation_array);
+					if ((byte_off & 3) != 0 ||
+					    (uint64)(byte_off >> 2) > UINT32_MAX)
+						local_word_ok = 0;
+				}
+			}
+			for (k = 0; k < r->ideal_count; k++) {
+				uint32 ideal = r->ideal_list[k];
+#ifdef HAVE_OMP
 #pragma omp atomic update
-			ideal_map[ideal].data++;
+#endif
+				ideal_map[ideal].data++;
+			}
+		}
+#ifdef HAVE_OMP
+#pragma omp critical (clique_max_rel)
+#endif
+		{
+			if (local_max > max_rel_index)
+				max_rel_index = local_max;
+			if (!local_word_ok)
+				use_word_off = 0;
 		}
 	}
 
-	/* mark all the ideals with small enough weight as
-	   belonging to a clique, and set the head of their
-	   linked list of relations to empty */
+	/* Parallel 2-pass prefix sum assigning each clique ideal
+	   (1 <= deg <= max_clique_relations) a contiguous slice of
+	   rev_rel_idx[], packed into ideal_map[i].data as
+	   IDEAL_MAP_CLIQUE | (offset << 14) | 0. */
 
-#pragma omp parallel for
-	for (i = 0; i < num_ideals; i++) {
-		if (ideal_map_payload(ideal_map + i) <= max_clique_relations) {
-			ideal_map[i].data = IDEAL_MAP_CLIQUE;
+	{
+		int32 nchunks = 1;
+		uint64 *chunk_totals;
+		uint64 *chunk_offsets;
+		int32 c;
+#ifdef HAVE_OMP
+		nchunks = omp_get_max_threads();
+		if (nchunks < 1)
+			nchunks = 1;
+#endif
+		chunk_totals = (uint64 *)xcalloc((size_t)nchunks, sizeof(uint64));
+		chunk_offsets = (uint64 *)xcalloc((size_t)nchunks, sizeof(uint64));
+
+#ifdef HAVE_OMP
+#pragma omp parallel for schedule(static)
+#endif
+		for (c = 0; c < nchunks; c++) {
+			uint64 lo = ((uint64)num_ideals * (uint64)c) / (uint64)nchunks;
+			uint64 hi = ((uint64)num_ideals * (uint64)(c + 1)) / (uint64)nchunks;
+			uint64 idx;
+			uint64 sum = 0;
+			for (idx = lo; idx < hi; idx++) {
+				uint64 d = ideal_map[idx].data;
+				if (d >= 1 && d <= max_clique_relations)
+					sum += d;
+			}
+			chunk_totals[c] = sum;
 		}
+
+		total_rev_entries = 0;
+		for (c = 0; c < nchunks; c++) {
+			chunk_offsets[c] = total_rev_entries;
+			total_rev_entries += chunk_totals[c];
+		}
+
+		if (total_rev_entries > CLIQUE_REV_MAX_OFFSET) {
+			logprintf(obj, "error: clique reverse-list exceeds 48-bit range\n");
+			exit(-1);
+		}
+
+#ifdef HAVE_OMP
+#pragma omp parallel for schedule(static)
+#endif
+		for (c = 0; c < nchunks; c++) {
+			uint64 lo = ((uint64)num_ideals * (uint64)c) / (uint64)nchunks;
+			uint64 hi = ((uint64)num_ideals * (uint64)(c + 1)) / (uint64)nchunks;
+			uint64 idx;
+			uint64 off = chunk_offsets[c];
+			for (idx = lo; idx < hi; idx++) {
+				uint64 d = ideal_map[idx].data;
+				if (d >= 1 && d <= max_clique_relations) {
+					ideal_map[idx].data = IDEAL_MAP_CLIQUE |
+						(off << CLIQUE_REV_COUNT_BITS);
+					off += d;
+				}
+			}
+		}
+
+		free(chunk_totals);
+		free(chunk_offsets);
 	}
 
-	/* for each relation */
+	if (total_rev_entries == 0) {
+		free(ideal_map);
+		return 0;
+	}
 
-// #pragma omp parallel for private(j, curr_relation)
-	for (i = 0; i < num_relations; i++) {
-		uint64 relation_array_word;
-		curr_relation = relation_ptr[i];
-		relation_array_word =
-				((uint32 *)curr_relation -
-				 (uint32 *)relation_array);
+	/* Parallel CSR fill: each clique ideal gets its relation word
+	   offsets (or indices if relation_array > 16 GB) written lock-free
+	   via atomic increment of the low 14-bit counter. */
 
-		/* for each ideal in the relation */
-
-		for (j = 0; j < curr_relation->ideal_count; j++) {
-			uint32 ideal = curr_relation->ideal_list[j];
-
-			if (!ideal_map_is_clique(ideal_map + ideal))
+	rev_rel_idx = (uint32 *)xmalloc((size_t)total_rev_entries * sizeof(uint32));
+#ifdef HAVE_OMP
+#pragma omp parallel for schedule(static)
+#endif
+	for (int64 ri = 0; ri < (int64)num_relations; ri++) {
+		relation_ideal_t *r = relation_ptr[ri];
+		uint32 rel_ref = use_word_off ?
+			(uint32)(((uint8 *)r - (uint8 *)relation_array) >> 2) :
+			(uint32)ri;
+		uint32 k;
+		for (k = 0; k < r->ideal_count; k++) {
+			uint32 ideal = r->ideal_list[k];
+			uint64 word, prev;
+#ifdef HAVE_OMP
+#pragma omp atomic read
+#endif
+			word = ideal_map[ideal].data;
+			if ((word & IDEAL_MAP_CLIQUE) == 0)
 				continue;
-
-			/* relation belongs in a clique because of this
-			   ideal; add it to the ideal's linked list */
-// #pragma omp critical (add_relation)
+#ifdef HAVE_OMP
+#pragma omp atomic capture
+#endif
+			prev = ideal_map[ideal].data++;
 			{
-				ideal_map_set_payload(ideal_map + ideal,
-				ideal_relation_list_append(&reverse_list, relation_array_word,
-					ideal_map_payload(ideal_map + ideal)));
+				uint64 off = (prev & IDEAL_MAP_PAYLOAD_MASK) >>
+						CLIQUE_REV_COUNT_BITS;
+				uint32 slot = (uint32)(prev & CLIQUE_REV_COUNT_MASK);
+				rev_rel_idx[off + slot] = rel_ref;
 			}
 		}
 	}
+
+	/* Canonicalize each clique ideal's CSR slice into ascending order so
+	   BFS visits relations and accumulates floating-point scores in the
+	   exact same order regardless of thread count or scheduling. */
+
+#ifdef HAVE_OMP
+#pragma omp parallel for schedule(static)
+#endif
+	for (int64 idx = 0; idx < (int64)num_ideals; idx++) {
+		uint64 val, off;
+		uint32 deg;
+		if (!ideal_map_is_clique(ideal_map + idx))
+			continue;
+		val = ideal_map[idx].data & IDEAL_MAP_PAYLOAD_MASK;
+		off = val >> CLIQUE_REV_COUNT_BITS;
+		deg = (uint32)(val & CLIQUE_REV_COUNT_MASK);
+		if (deg == 2) {
+			uint32 a = rev_rel_idx[off];
+			uint32 b = rev_rel_idx[off + 1];
+			if (a > b) {
+				rev_rel_idx[off] = b;
+				rev_rel_idx[off + 1] = a;
+			}
+		}
+		else if (deg > 2) {
+			uint32 p, q;
+			for (p = 1; p < deg; p++) {
+				uint32 key = rev_rel_idx[off + p];
+				q = p;
+				while (q > 0 && rev_rel_idx[off + q - 1] > key) {
+					rev_rel_idx[off + q] = rev_rel_idx[off + q - 1];
+					q--;
+				}
+				rev_rel_idx[off + q] = key;
+			}
+		}
+	}
+
+	/* Parallel lock-free canonical-root BFS:
+	   ideal_map, rev_rel_idx, and relation_array are strictly read-only.
+	   Each connected component of clique ideals is owned and emitted
+	   exclusively by its minimum ideal ID (canonical root). Any BFS
+	   starting from ideal root that discovers a clique ideal < root
+	   aborts immediately. Surviving cliques are batched per thread and
+	   merged into the global top-K heap. */
 
 	num_clique = 0;
 	clique_heap = (clique_t *)xmalloc((size_t)clique_heap_size * sizeof(clique_t));
 
-	num_clique_relations_alloc = 500;
-	clique_relations = (uint32 *)xmalloc((size_t)num_clique_relations_alloc *
-					sizeof(uint32));
+#ifdef HAVE_OMP
+#pragma omp parallel
+#endif
+	{
+		uint32 clique_rel_refs[CLIQUE_SMALL_LINEAR + 1];
+		uint32 *clique_rel_ids = (uint32 *)xmalloc(65536 * sizeof(uint32));
+		uint32 *clique_ideals = (uint32 *)xmalloc(65536 * sizeof(uint32));
+		local_hash_t rel_ht, ideal_ht;
 
-	num_clique_ideals_alloc = 500;
-	clique_ideals = (uint32 *)xmalloc(num_clique_ideals_alloc *
-					sizeof(uint32));
+		clique_cand_t *batch = (clique_cand_t *)xmalloc(
+				CLIQUE_BATCH_CAP * sizeof(clique_cand_t));
+		uint32 batch_count = 0;
+		size_t batch_rels_cap = (size_t)CLIQUE_BATCH_CAP * 8;
+		size_t batch_rels_used = 0;
+		uint32 *batch_rels = (uint32 *)xmalloc(batch_rels_cap * sizeof(uint32));
 
-	/* find all the cliques and save the heaviest ones.
-	   We perform breadth first search by iterating through
-	   all of the ideals */
+		int64 start_ideal;
 
-	for (i = 0; i < num_ideals; i++) {
-		clique_t *next_clique;
-		uint32 curr_clique_ideal;
-		float clique_score = 0.0;
+		local_hash_init(&rel_ht);
+		local_hash_init(&ideal_ht);
 
-		/* check if the ideal is not part of a clique,
-		   or is part of a clique but the clique has
-		   already been visited */
+#ifdef HAVE_OMP
+#pragma omp for schedule(guided, 256)
+#endif
+		for (start_ideal = 0; start_ideal < (int64)num_ideals; start_ideal++) {
+			uint32 root = (uint32)start_ideal;
+			uint32 curr_clique_ideal = 0;
+			uint32 num_clique_ideals = 1;
+			uint32 num_clique_relations = 0;
+			int use_ideal_ht = 0;
+			int use_rel_ht = 0;
+			int aborted = 0;
+			double clique_score = 0.0;
+			float score_f;
+			float cur_min;
 
-		if (!ideal_map_is_clique(ideal_map + i) ||
-		    ideal_map_is_connected(ideal_map + i))
-			continue;
+			if (!ideal_map_is_clique(ideal_map + root))
+				continue;
 
-		/* we've found a clique, and have to measure its
-		   weight and find all the relations in it.
+			clique_ideals[0] = root;
 
-		   This is a fairly standard breadth-first search.
-		   We find all the unvisited relations that contain
-		   this ideal, list them, and add any unvisited
-		   clique ideals they contain to a queue. The clique
-		   is complete when the queue of clique ideals is empty */
+			while (curr_clique_ideal < num_clique_ideals) {
+				uint32 idx = clique_ideals[curr_clique_ideal++];
+				uint64 val = ideal_map[idx].data & IDEAL_MAP_PAYLOAD_MASK;
+				uint64 off = val >> CLIQUE_REV_COUNT_BITS;
+				uint32 deg = (uint32)(val & CLIQUE_REV_COUNT_MASK);
+				uint32 ri_i;
 
-		num_clique_relations = 0;
-		curr_clique_ideal = 0;
-		clique_ideals[0] = i;
-		ideal_map_set_connected(ideal_map + i);
-		num_clique_ideals = 1;
+				for (ri_i = 0; ri_i < deg; ri_i++) {
+					uint32 r_ref = rev_rel_idx[off + ri_i];
+					relation_ideal_t *r;
+					uint32 k;
 
-		/* for each clique ideal in the queue */
-
-		while (curr_clique_ideal < num_clique_ideals) {
-			uint32 idx = clique_ideals[curr_clique_ideal];
-			uint64 offset = ideal_map_payload(ideal_map + idx);
-
-			/* find the relations containing the ideal */
-
-			while (offset != 0) {
-				ideal_relation_t *rev = ideal_relation_list_at_fast(&reverse_list, offset);
-				relation_ideal_t *r = (relation_ideal_t *)(
-						(uint32 *)relation_array +
-						ideal_relation_word(rev));
-
-				if (r->connected) {
-					offset = ideal_relation_next(rev);
-					continue;
-				}
-
-				/* relation seen for the first time;
-				   look for clique ideals it contains */
-
-				clique_score += 0.002f * (float)r->gf2_factors;
-
-				for (j = 0; j < r->ideal_count; j++) {
-					uint32 new_ideal = r->ideal_list[j];
-					ideal_map_t *map = ideal_map+new_ideal;
-
-					/* add the contribution of this ideal
-					   to the score of the clique */
-
-					if (!ideal_map_is_clique(map)) {
-						float inv = 1.0f /
-							(float)ideal_map_payload(map);
-						clique_score += inv * inv;
-						continue;
-					}
-
-					if (ideal_map_is_connected(map))
-						continue;
-
-					/* ideal is a clique ideal and has
-					   not been visited before; add it
-					   to the queue */
-
-					if ((size_t)num_clique_ideals ==
-						num_clique_ideals_alloc) {
-						size_t new_alloc = num_clique_ideals_alloc +
-							num_clique_ideals_alloc / 2;
-						if (new_alloc > (size_t)num_ideals)
-							new_alloc = num_ideals;
-						if (new_alloc <= num_clique_ideals_alloc) {
-							printf("error: clique ideal queue exceeds dataset size\n");
-							exit(-1);
+					/* check if this relation was already visited */
+					if (!use_rel_ht) {
+						int seen = 0;
+						uint32 q;
+						for (q = 0; q < num_clique_relations; q++) {
+							if (clique_rel_refs[q] == r_ref) {
+								seen = 1;
+								break;
+							}
 						}
-						num_clique_ideals_alloc = new_alloc;
-						clique_ideals = (uint32 *)xrealloc(clique_ideals,
-							num_clique_ideals_alloc * sizeof(uint32));
+						if (seen)
+							continue;
+						clique_rel_refs[num_clique_relations] = r_ref;
+						if (num_clique_relations == CLIQUE_SMALL_LINEAR) {
+							local_hash_reset(&rel_ht, clique_rel_refs,
+									num_clique_relations + 1);
+							use_rel_ht = 1;
+						}
 					}
-					clique_ideals[num_clique_ideals++] =
-							new_ideal;
-					ideal_map_set_connected(map);
-				}
-
-				/* save the relation and mark as visited */
-
-				if ((size_t)num_clique_relations ==
-						num_clique_relations_alloc) {
-					size_t new_alloc = num_clique_relations_alloc +
-						num_clique_relations_alloc / 2;
-					if (new_alloc > (size_t)num_relations)
-						new_alloc = num_relations;
-					if (new_alloc <= num_clique_relations_alloc) {
-						printf("error: clique relation queue exceeds dataset size\n");
-						exit(-1);
+					else {
+						if (local_hash_insert(&rel_ht, r_ref))
+							continue;
+						if (num_clique_relations >= 65535) {
+							aborted = 1;
+							break;
+						}
 					}
-					num_clique_relations_alloc = new_alloc;
-					clique_relations = (uint32 *)xrealloc(
-						clique_relations,
-						num_clique_relations_alloc * sizeof(uint32));
+
+					r = use_word_off ?
+						(relation_ideal_t *)((uint32 *)relation_array + r_ref) :
+						relation_ptr[r_ref];
+					clique_rel_ids[num_clique_relations++] = r->rel_index;
+					clique_score += 0.002 * (double)r->gf2_factors;
+
+					for (k = 0; k < r->ideal_count; k++) {
+						uint32 new_ideal = r->ideal_list[k];
+						ideal_map_t *map = ideal_map + new_ideal;
+
+						if (!ideal_map_is_clique(map)) {
+							uint64 d = ideal_map_payload(map);
+							if (d < 256)
+								clique_score += inv_deg_sq_lut[d];
+							else {
+								double inv = 1.0 / (double)d;
+								clique_score += inv * inv;
+							}
+							continue;
+						}
+
+						/* canonical-root check: abort immediately if
+						   this component has a smaller ideal ID */
+						if (new_ideal < root) {
+							aborted = 1;
+							break;
+						}
+						if (new_ideal == idx)
+							continue;
+
+						if (!use_ideal_ht) {
+							int seen = 0;
+							uint32 q;
+							for (q = 0; q < num_clique_ideals; q++) {
+								if (clique_ideals[q] == new_ideal) {
+									seen = 1;
+									break;
+								}
+							}
+							if (seen)
+								continue;
+							if (num_clique_ideals >= 65535) {
+								aborted = 1;
+								break;
+							}
+							clique_ideals[num_clique_ideals++] = new_ideal;
+							if (num_clique_ideals == CLIQUE_SMALL_LINEAR + 1) {
+								local_hash_reset(&ideal_ht, clique_ideals,
+										num_clique_ideals);
+								use_ideal_ht = 1;
+							}
+						}
+						else {
+							if (local_hash_insert(&ideal_ht, new_ideal))
+								continue;
+							if (num_clique_ideals >= 65535) {
+								aborted = 1;
+								break;
+							}
+							clique_ideals[num_clique_ideals++] = new_ideal;
+						}
+					}
+					if (aborted)
+						break;
 				}
-				clique_relations[num_clique_relations++] = r->rel_index;
-				r->connected = 1;
-				offset = ideal_relation_next(rev);
+				if (aborted)
+					break;
 			}
 
-			/* current clique ideal is finished */
+			if (aborted || num_clique_relations == 0)
+				continue;
 
-			curr_clique_ideal++;
+			score_f = (float)clique_score;
+#ifdef HAVE_OMP
+#pragma omp atomic read
+#endif
+			cur_min = global_min_score;
+			if (score_f < cur_min)
+				continue;
+
+			/* append to thread-local candidate batch */
+			if (batch_rels_used + num_clique_relations > batch_rels_cap) {
+				size_t new_cap = batch_rels_cap * 2;
+				while (new_cap < batch_rels_used + num_clique_relations)
+					new_cap *= 2;
+				batch_rels = (uint32 *)xrealloc(batch_rels,
+						new_cap * sizeof(uint32));
+				batch_rels_cap = new_cap;
+			}
+			batch[batch_count].num_relations = (uint16)num_clique_relations;
+			batch[batch_count].num_ideals = (uint16)num_clique_ideals;
+			batch[batch_count].score = score_f;
+			batch[batch_count].min_ideal = root;
+			batch[batch_count].rel_off = (uint32)batch_rels_used;
+			memcpy(batch_rels + batch_rels_used, clique_rel_ids,
+					(size_t)num_clique_relations * sizeof(uint32));
+			batch_rels_used += num_clique_relations;
+			batch_count++;
+
+			if (batch_count == CLIQUE_BATCH_CAP ||
+			    batch_rels_used >= CLIQUE_BATCH_RELS_FLUSH) {
+#ifdef HAVE_OMP
+#pragma omp critical (clique_heap_merge)
+#endif
+				flush_clique_batch(clique_heap, &num_clique,
+						clique_heap_size, &global_min_score,
+						batch, batch_count, batch_rels);
+				batch_count = 0;
+				batch_rels_used = 0;
+			}
 		}
 
-		/* clique is enumerated; throw it away if it is
-		   too large to fit into a packed structure */
-
-		if (num_clique_relations > 65535 ||
-		     num_clique_ideals > 65535)
-			continue;
-
-		if (num_clique < clique_heap_size) {
-			/* heap not full; append this clique */
-			next_clique = clique_heap + num_clique;
-		}
-		else if (clique_score <= clique_heap[0].score) {
-			/* all cliques in the heap are heavier
-			   than this one; just skip it */
-			continue;
-		}
-		else {
-			/* this clique replaces the lowest-
-			   scoring clique in the heap */
-			next_clique = clique_heap;
-			free(next_clique->relation_index);
+		if (batch_count > 0) {
+#ifdef HAVE_OMP
+#pragma omp critical (clique_heap_merge)
+#endif
+			flush_clique_batch(clique_heap, &num_clique,
+					clique_heap_size, &global_min_score,
+					batch, batch_count, batch_rels);
 		}
 
-		/* save this clique */
-
-		next_clique->num_relations = (uint16)num_clique_relations;
-		next_clique->num_ideals = (uint16)num_clique_ideals;
-		next_clique->score = clique_score;
-		next_clique->relation_index =
-				(uint32 *)xmalloc((size_t)num_clique_relations *
-						sizeof(uint32));
-		memcpy(next_clique->relation_index,
-			clique_relations,
-			(size_t)num_clique_relations * sizeof(uint32));
-
-		/* manage the heap */
-
-		if (num_clique < clique_heap_size) {
-			if (num_clique == clique_heap_size - 1)
-				make_heap(clique_heap, clique_heap_size);
-			num_clique++;
-		}
-		else {
-			heapify(clique_heap, 0, clique_heap_size);
-		}
+		local_hash_free(&rel_ht);
+		local_hash_free(&ideal_ht);
+		free(clique_rel_ids);
+		free(clique_ideals);
+		free(batch);
+		free(batch_rels);
 	}
 
-	ideal_relation_list_free(&reverse_list);
+	free(rev_rel_idx);
 	free(ideal_map);
-	free(clique_relations);
-	free(clique_ideals);
 
 	/* put the heaviest cliques first */
 
@@ -580,6 +982,7 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 
 	for (i = 0; i < num_clique; i++) {
 		clique_t *curr_clique = clique_heap + i;
+		uint32 *crels = clique_rels_ptr(curr_clique);
 		uint64 next_delete = (uint64)num_delete + curr_clique->num_relations;
 		uint64 next_excess = excess_budget +
 				curr_clique->num_ideals;
@@ -594,7 +997,7 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 		num_ideals_delete += curr_clique->num_ideals;
 
 		for (j = 0; j < curr_clique->num_relations; j++) {
-			uint32 rel = curr_clique->relation_index[j];
+			uint32 rel = crels[j];
 			delete_bitmap[(size_t)rel >> 3] |= (uint8)(1U << (rel & 7));
 		}
 		if (next_delete > UINT32_MAX) {
@@ -613,9 +1016,8 @@ static uint32 purge_cliques_core(msieve_obj *obj,
 		num_delete = 0;
 	}
 
-
 	for (i = 0; i < num_clique; i++)
-		free(clique_heap[i].relation_index);
+		clique_free_rels(clique_heap + i);
 	free(clique_heap);
 	free(delete_bitmap);
 	return num_delete;
