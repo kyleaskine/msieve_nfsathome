@@ -346,38 +346,45 @@ void logprintf(msieve_obj *obj, char *fmt, ...) {
 	va_list ap;
 
 	/* do *not* initialize 'ap' and use it twice; this
-	   causes crashes on AMD64 */
+	   causes crashes on AMD64. Serialize under OpenMP because
+	   ctime() uses a static buffer and concurrent appends would
+	   interleave log lines. */
 
-	if (obj->flags & MSIEVE_FLAG_USE_LOGFILE) {
-		time_t t = time(NULL);
-		char buf[64];
+#ifdef HAVE_OMP
+#pragma omp critical (msieve_logprintf)
+#endif
+	{
+		if (obj->flags & MSIEVE_FLAG_USE_LOGFILE) {
+			time_t t = time(NULL);
+			char buf[64];
 #ifdef HAVE_MPI
-		char namebuf[256];
-		sprintf(namebuf, "%s.mpi%02u", 
-				obj->logfile_name, obj->mpi_rank);
-		FILE *logfile = fopen(namebuf, "a");
+			char namebuf[256];
+			sprintf(namebuf, "%s.mpi%02u", 
+					obj->logfile_name, obj->mpi_rank);
+			FILE *logfile = fopen(namebuf, "a");
 #else
-		FILE *logfile = fopen(obj->logfile_name, "a");
+			FILE *logfile = fopen(obj->logfile_name, "a");
 #endif
 
-		if (logfile == NULL) {
-			fprintf(stderr, "cannot open logfile\n");
-			exit(-1);
-		}
+			if (logfile == NULL) {
+				fprintf(stderr, "cannot open logfile\n");
+				exit(-1);
+			}
 
-		va_start(ap, fmt);
-		buf[0] = 0;
-		strcpy(buf, ctime(&t));
-		*(strchr(buf, '\n')) = 0;
-		fprintf(logfile, "%s  ", buf);
-		vfprintf(logfile, fmt, ap);
-		fclose(logfile);
-		va_end(ap);
-	}
-	if (obj->flags & MSIEVE_FLAG_LOG_TO_STDOUT) {
-		va_start(ap, fmt);
-		vfprintf(stdout, fmt, ap);
-		va_end(ap);
+			va_start(ap, fmt);
+			buf[0] = 0;
+			strcpy(buf, ctime(&t));
+			*(strchr(buf, '\n')) = 0;
+			fprintf(logfile, "%s  ", buf);
+			vfprintf(logfile, fmt, ap);
+			fclose(logfile);
+			va_end(ap);
+		}
+		if (obj->flags & MSIEVE_FLAG_LOG_TO_STDOUT) {
+			va_start(ap, fmt);
+			vfprintf(stdout, fmt, ap);
+			va_end(ap);
+		}
 	}
 }
 

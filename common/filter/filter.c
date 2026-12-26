@@ -336,6 +336,13 @@ void filter_free_relsets(merge_t *merge) {
 	merge->num_ideals = 0;
 }
 
+size_t filter_merge_mem_bytes(const merge_t *merge) {
+	if (merge == NULL)
+		return 0;
+	return merge_mem_pool_bytes(merge->data_pool) +
+		(size_t)merge->num_relsets * sizeof(relation_set_t);
+}
+
 /* 1 and the generation if a committed relation map is present, 0 if
    there is none, -1 (logged) if there is one that can't be used */
 

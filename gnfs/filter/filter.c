@@ -12,6 +12,9 @@ benefit from your work.
 $Id$
 --------------------------------------------------------------------*/
 
+#ifdef HAVE_OMP
+#include <omp.h>
+#endif
 #include "filter.h"
 #include "rmap.h"
 
@@ -250,6 +253,8 @@ static uint32 do_merge(msieve_obj *obj, filter_t *filter,
    the same as separate merges from the same relations would give.
    Returns the relations needed, as do_merge() does. */
 
+#define MAX_TARGET_DENSITIES 16
+
 static uint32 do_merge_multi(msieve_obj *obj, filter_t *filter,
 			const double *targets, uint32 num_targets,
 			uint64 ram_size) {
@@ -288,26 +293,139 @@ static uint32 do_merge_multi(msieve_obj *obj, filter_t *filter,
 	}
 
 	/* the merge state is gone, so only the cycles remain in memory
-	   while each target is optimized and written */
+	   while each target is optimized and written. Each target has its
+	   own merge_t and private pool, so optimize and dump them in
+	   parallel up to what fits comfortably in available RAM, then
+	   emit their logs in ascending density order */
 
-	for (d = 0; d < num_early; d++) {
-		logprintf(obj, "writing cycles for target density %.0f\n",
-				targets[d]);
-		filter_postproc_relsets(obj, early + d);
-		sprintf(dsuffix, ".%d", (int)(targets[d] + 0.5));
-		filter_dump_relsets(obj, early + d, dsuffix);
-		filter_free_relsets(early + d);
+	{
+		merge_t **jobs = (merge_t **)xcalloc((size_t)num_targets,
+						sizeof(merge_t *));
+		double *job_targets = (double *)xcalloc((size_t)num_targets,
+						sizeof(double));
+		postproc_stats_t *job_stats = (postproc_stats_t *)xcalloc(
+						(size_t)num_targets,
+						sizeof(postproc_stats_t));
+		uint32 num_jobs = 0;
+		uint32 max_concurrent = 1;
+		int dup_suffix = 0;
+
+		for (d = 0; d < num_early && num_jobs < num_targets; d++) {
+			jobs[num_jobs] = early + d;
+			job_targets[num_jobs] = targets[d];
+			num_jobs++;
+		}
+		if (status == 0 && num_jobs < num_targets) {
+			jobs[num_jobs] = &merge;
+			job_targets[num_jobs] = targets[num_targets - 1];
+			num_jobs++;
+		}
+
+		for (d = 0; d < num_jobs && !dup_suffix; d++) {
+			uint32 d2;
+			int s1 = (int)(job_targets[d] + 0.5);
+			for (d2 = d + 1; d2 < num_jobs; d2++) {
+				if (s1 == (int)(job_targets[d2] + 0.5)) {
+					dup_suffix = 1;
+					break;
+				}
+			}
+		}
+
+#ifdef HAVE_OMP
+		if (num_jobs > 1 && !dup_suffix) {
+			uint64 max_est = 0;
+			uint64 held_bytes = 0;
+			uint64 host_avail = get_avail_ram_size();
+			uint64 avail;
+			uint32 nthreads = (uint32)omp_get_max_threads();
+
+			for (d = 0; d < num_jobs; d++) {
+				uint64 total_rels = 0;
+				uint32 ri;
+				uint64 est;
+				for (ri = 0; ri < jobs[d]->num_relsets; ri++)
+					total_rels += jobs[d]->relset_array[ri].num_relations;
+				est = (uint64)jobs[d]->num_relsets * 48 +
+				      total_rels * 24;
+				if (est > max_est)
+					max_est = est;
+				held_bytes += (uint64)filter_merge_mem_bytes(jobs[d]);
+			}
+			if (ram_size > 0) {
+				uint64 budget_avail = (ram_size > held_bytes) ?
+					(ram_size - held_bytes) : 0;
+				avail = (host_avail > 0) ?
+					MIN(host_avail, budget_avail) :
+					budget_avail;
+			}
+			else {
+				avail = host_avail;
+			}
+
+			if (max_est > 0 && avail > 0) {
+				uint64 cap = ((avail / 10) * 7) / max_est;
+				if (cap > num_jobs)
+					cap = num_jobs;
+				if (cap > nthreads)
+					cap = nthreads;
+				if (cap >= 1)
+					max_concurrent = (uint32)cap;
+			}
+		}
+#endif
+
+		if (max_concurrent > 1) {
+			int32 k;
+
+			for (d = 0; d < num_jobs; d++) {
+				logprintf(obj, "writing cycles for target "
+						"density %.0f\n",
+						job_targets[d]);
+			}
+			logprintf(obj, "optimizing %u target densities in "
+					"parallel (%u concurrent)\n",
+					num_jobs, max_concurrent);
+#ifdef HAVE_OMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(max_concurrent)
+#endif
+			for (k = 0; k < (int32)num_jobs; k++) {
+				/* heaviest (highest-density) target first */
+				uint32 idx = num_jobs - 1 - (uint32)k;
+				char local_suffix[32];
+
+				filter_postproc_relsets_core(jobs[idx],
+							&job_stats[idx]);
+				sprintf(local_suffix, ".%d",
+					(int)(job_targets[idx] + 0.5));
+				filter_dump_relsets(obj, jobs[idx], local_suffix);
+				filter_free_relsets(jobs[idx]);
+			}
+
+			for (d = 0; d < num_jobs; d++) {
+				logprintf(obj, "cycle optimization for target "
+						"density %.0f:\n",
+						job_targets[d]);
+				filter_postproc_log_stats(obj, &job_stats[d]);
+			}
+		}
+		else {
+			for (d = 0; d < num_jobs; d++) {
+				logprintf(obj, "writing cycles for target "
+						"density %.0f\n",
+						job_targets[d]);
+				filter_postproc_relsets(obj, jobs[d]);
+				sprintf(dsuffix, ".%d",
+					(int)(job_targets[d] + 0.5));
+				filter_dump_relsets(obj, jobs[d], dsuffix);
+				filter_free_relsets(jobs[d]);
+			}
+		}
+		free(jobs);
+		free(job_targets);
+		free(job_stats);
 	}
 	free(early);
-
-	if (status == 0) {
-		logprintf(obj, "writing cycles for target density %.0f\n",
-				targets[num_targets - 1]);
-		filter_postproc_relsets(obj, &merge);
-		sprintf(dsuffix, ".%d", (int)(targets[num_targets - 1] + 0.5));
-		filter_dump_relsets(obj, &merge, dsuffix);
-		filter_free_relsets(&merge);
-	}
 	return 0;
 }
 
@@ -381,7 +499,7 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 	uint64 max_relations = 0;
 	uint32 filter_bound = 0;
 	double target_density = 0;
-	double target_densities[16];
+	double target_densities[MAX_TARGET_DENSITIES];
 	uint32 num_densities = 0;
 	uint32 max_weight = 20;
 	char lp_filename[256];
@@ -441,7 +559,7 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 			const char *p = tmp + 15;
 			char *endptr;
 			uint32 di, dj;
-			while (num_densities < 16) {
+			while (num_densities < MAX_TARGET_DENSITIES) {
 				double d = strtod(p, &endptr);
 				if (endptr == p) break;
 				target_densities[num_densities++] = d;
@@ -457,6 +575,18 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 					dj--;
 				}
 				target_densities[dj] = key;
+			}
+			for (di = 1; di < num_densities; di++) {
+				int s0 = (int)(target_densities[di - 1] + 0.5);
+				int s1 = (int)(target_densities[di] + 0.5);
+				if (s0 == s1) {
+					logprintf(obj, "error: target densities "
+						"%.2f and %.2f map to the same "
+						".cyc.%d suffix\n",
+						target_densities[di - 1],
+						target_densities[di], s0);
+					exit(-1);
+				}
 			}
 			if (num_densities == 1) {
 				target_density = target_densities[0];

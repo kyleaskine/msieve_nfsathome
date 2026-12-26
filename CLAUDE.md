@@ -125,7 +125,7 @@ Extensions added for NFS@Home distributed factoring workflows, all controlled vi
 
 **Multi-density filtering** (`gnfs/filter/filter.c`):
 - `target_density=80,100,120` — comma-separated list; densities are sorted numerically, each written to `msieve.dat.cyc.80` / `.cyc.100` / `.cyc.120`; stops at first failure (a density the merge cannot reach is not one: see Unreachable target density below)
-- In the small and medium paths, clique removal, the 2-way merge and the full merge run once for all densities (`do_merge_multi`, `filter_merge_full_multi` in `common/filter/merge.c`). `target_density` is only the full merge's stopping test (`avg_cycle_weight >= target_density` when the active heap empties), so the merge for the highest density passes through the exact state where each lower one stops; `save_cycles` copies that state's cycles into their own `merge_t` and pool and finishes them as a separate merge would. Cycle optimization and the `.cyc.NNN` writes run after the merge, once its state is freed. The `.cyc.NNN` files match separate per-density merges. The large (partial) path still filters each density separately, since whether a `max_weight` attempt is accepted depends on its density
+- In the small and medium paths, clique removal, the 2-way merge and the full merge run once for all densities (`do_merge_multi`, `filter_merge_full_multi` in `common/filter/merge.c`). `target_density` is only the full merge's stopping test (`avg_cycle_weight >= target_density` when the active heap empties), so the merge for the highest density passes through the exact state where each lower one stops; `save_cycles` copies that state's cycles into their own `merge_t` and pool and finishes them as a separate merge would. Cycle optimization and the `.cyc.NNN` writes run after the merge, once its state is freed — in parallel across densities via OpenMP (heaviest first, concurrency gated by available RAM, with logs emitted in ascending density order). The `.cyc.NNN` files match separate per-density merges. The large (partial) path still filters each density separately, since whether a `max_weight` attempt is accepted depends on its density
 - Log: one "commencing 2-way merge" / "commencing full merge", then "saving cycles for target density N" as each lower density is passed, "finishing cycles for target density N" for the last, and "writing cycles for target density N" before each cycle optimization (older builds logged "trying target density N" per density; `report_job.sh` accepts both)
 
 **Filtering quality & merge tuning** (`common/filter/clique.c`, `merge_util.c`, `merge.c`, `filter_priv.h`, `include/common.h`):
@@ -139,7 +139,7 @@ Extensions added for NFS@Home distributed factoring workflows, all controlled vi
 - On 105__871_13m1 (31.4M relation sets after the 2-way merge), TD 130 had failed with 172,729 of 6,997,002 cycles; it now stops at density 124.14 (the old merge's last valid pause was at 124.32, where steps were losing 540-730 spare cycles each), and the 13.8M matrix builds. TD 110's cycles are unchanged
 
 **Multi-density matrix build** (`gnfs/gf2.c`):
-- `all_matbuild=1` — scans for `.cyc.NNN` files, builds a `.mat.NNN` (and `.mat.idx.NNN`) for each; implies `only_matbuild=1`
+- `all_matbuild=1` — scans for `.cyc.NNN` files, builds a `.mat.NNN` (and `.mat.idx.NNN`) for each; implies `only_matbuild=1`. When multiple `.cyc.NNN` files share the same relation-map generation, loads the union of required relations from the savefile and computes QCB once across all densities (dropping the relation list before `reduce_matrix` via temporary `.init` files if available RAM is tight).
 
 **Density selection for LA** (`gnfs/gf2.c`):
 - `select_density=100` — renames `msieve.dat.cyc.100` → `msieve.dat.cyc` and `msieve.dat.mat.100` → `msieve.dat.mat` (and `.mat.idx`), then skips the matrix build and runs Lanczos directly
@@ -191,6 +191,7 @@ These options are off unless given on the command line or chosen from a `la_defa
 | `msieve.dat` | sieving | `-nc1` |
 | `msieve.dat.lp` | `-nc1` (internal) | `-nc1` |
 | `msieve.dat.cyc[.NNN]` | `-nc1` | `-nc2` |
+| `msieve.dat.mat.<NNN>.init` | `-nc2` (`all_matbuild=1`, tight RAM) | `-nc2` (`all_matbuild=1`, removed after finalize) |
 | `msieve.dat.mat[.NNN]` | `-nc2` | `-nc2` (Lanczos) |
 | `msieve.dat.mat.idx[.NNN]` | `-nc2` (MPI mode) | `-nc2` (MPI) |
 | `msieve.dat.dep` | `-nc2` | `-nc3` |

@@ -277,14 +277,16 @@ static void store_next_relset_group(merge_aux_t *aux,
 
 /*--------------------------------------------------------------------*/
 #define LOG2_REL_HASHTABLE_SIZE 23
-#define NUM_CYCLE_BINS 9
+#define NUM_CYCLE_BINS POSTPROC_CYCLE_BINS
 
-void filter_postproc_relsets(msieve_obj *obj, merge_t *merge) {
+void filter_postproc_relsets_core(merge_t *merge, postproc_stats_t *stats) {
 
-	/* external interface to the postprocessing phase */
+	/* thread-safe core of the cycle postprocessing phase: operates
+	   strictly on merge's private arrays/pool with no logging or
+	   shared mutable state so multiple target densities can be
+	   optimized concurrently */
 
 	uint32 i, j;
-	uint32 cycle_bins[NUM_CYCLE_BINS + 2] = {0};
 	uint32 max_ideal_list_size;
 	uint32 num_relations;
 	relation_set_t *relset_array = merge->relset_array;
@@ -296,7 +298,7 @@ void filter_postproc_relsets(msieve_obj *obj, merge_t *merge) {
 	heap_t inactive_heap;
 	merge_aux_t *aux;
 
-	logprintf(obj, "commencing cycle optimization\n");
+	memset(stats, 0, sizeof(*stats));
 
 	/* we will call the relation sets 'cycles' here, but they
 	   are treated the same as in the merge phase. Instead of a
@@ -348,7 +350,7 @@ void filter_postproc_relsets(msieve_obj *obj, merge_t *merge) {
 	}
 	num_ideals = merge->num_ideals = hashtable_get_num(&h);
 	hashtable_free(&h);
-	logprintf(obj, "start with %u relations\n", num_relations);
+	stats->start_relations = num_relations;
 
 	/* initialize the heaps for tracking cycles; all cycles
 	   start out active. Then add each cycle to the heaps;
@@ -397,21 +399,20 @@ void filter_postproc_relsets(msieve_obj *obj, merge_t *merge) {
 					relset_array);
 	}
 
-	logprintf(obj, "pruned %u relations\n", num_relations);
-	logprintf(obj, "memory use: %.1f MB\n", (double)
-			get_merge_memuse(relset_array, num_relsets,
-						&ideal_list) / 1048576);
+	stats->pruned_relations = num_relations;
+	stats->mem_mb = (double)get_merge_memuse(relset_array, num_relsets,
+						&ideal_list) / 1048576;
 
-	/* print statistics on the final collection of cycles */
+	/* collect statistics on the final collection of cycles */
 
 	for (i = j = 0; i < num_relsets; i++) {
 		relation_set_t *r = relset_array + i;
 		j = MAX(j, r->num_relations);
 
 		if (r->num_relations > NUM_CYCLE_BINS)
-			cycle_bins[NUM_CYCLE_BINS+1]++;
+			stats->cycle_bins[NUM_CYCLE_BINS + 1]++;
 		else
-			cycle_bins[r->num_relations]++;
+			stats->cycle_bins[r->num_relations]++;
 
 		{
 			uint32 old_words = r->num_relations + r->num_large_ideals;
@@ -421,15 +422,36 @@ void filter_postproc_relsets(msieve_obj *obj, merge_t *merge) {
 		r->num_small_ideals = 0;
 		r->num_large_ideals = 0;
 	}
-	logprintf(obj, "distribution of cycle lengths:\n");
-	for (i = 1; i < NUM_CYCLE_BINS + 1; i++)
-		logprintf(obj, "%u relations: %u\n", i, cycle_bins[i]);
-	logprintf(obj, "%u+ relations: %u\n", i, cycle_bins[i]);
-	logprintf(obj, "heaviest cycle: %u relations\n", j);
+	stats->heaviest_cycle = j;
 
 	heap_free(&active_heap);
 	heap_free(&inactive_heap);
 	ideal_list_free(&ideal_list);
 	merge_aux_free(aux);
 	free(aux);
+}
+
+/*--------------------------------------------------------------------*/
+void filter_postproc_log_stats(msieve_obj *obj, const postproc_stats_t *stats) {
+
+	uint32 i;
+
+	logprintf(obj, "start with %u relations\n", stats->start_relations);
+	logprintf(obj, "pruned %u relations\n", stats->pruned_relations);
+	logprintf(obj, "memory use: %.1f MB\n", stats->mem_mb);
+	logprintf(obj, "distribution of cycle lengths:\n");
+	for (i = 1; i < NUM_CYCLE_BINS + 1; i++)
+		logprintf(obj, "%u relations: %u\n", i, stats->cycle_bins[i]);
+	logprintf(obj, "%u+ relations: %u\n", i, stats->cycle_bins[i]);
+	logprintf(obj, "heaviest cycle: %u relations\n", stats->heaviest_cycle);
+}
+
+/*--------------------------------------------------------------------*/
+void filter_postproc_relsets(msieve_obj *obj, merge_t *merge) {
+
+	postproc_stats_t stats;
+
+	logprintf(obj, "commencing cycle optimization\n");
+	filter_postproc_relsets_core(merge, &stats);
+	filter_postproc_log_stats(obj, &stats);
 }

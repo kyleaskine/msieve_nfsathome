@@ -13,6 +13,9 @@ $Id$
 --------------------------------------------------------------------*/
 
 #include <util.h>
+#if !defined(WIN32) && !defined(_WIN64)
+#include <sys/statvfs.h>
+#endif
 
 /*---------------------------------------------------------------------*/
 void *
@@ -628,6 +631,54 @@ uint64 get_avail_ram_size(void) {
 	return (uint64)page_size * (uint64)num_pages;
 #else
 	return 0;
+#endif
+}
+
+/*--------------------------------------------------------------------*/
+uint64 get_fs_avail_bytes(const char *path) {
+
+	char dir[512];
+	const char *slash;
+
+	if (path == NULL || path[0] == '\0')
+		return 0;
+
+	slash = strrchr(path, '/');
+#if defined(WIN32) || defined(_WIN64)
+	{
+		const char *bslash = strrchr(path, '\\');
+		if (bslash != NULL && (slash == NULL || bslash > slash))
+			slash = bslash;
+	}
+#endif
+	if (slash == NULL) {
+		strcpy(dir, ".");
+	}
+	else if (slash == path) {
+		strcpy(dir, "/");
+	}
+	else {
+		size_t len = (size_t)(slash - path);
+		if (len >= sizeof(dir))
+			len = sizeof(dir) - 1;
+		memcpy(dir, path, len);
+		dir[len] = '\0';
+	}
+
+#if defined(WIN32) || defined(_WIN64)
+	{
+		ULARGE_INTEGER avail;
+		if (GetDiskFreeSpaceExA(dir, &avail, NULL, NULL) == FALSE)
+			return 0;
+		return (uint64)avail.QuadPart;
+	}
+#else
+	{
+		struct statvfs st;
+		if (statvfs(dir, &st) != 0)
+			return 0;
+		return (uint64)st.f_bavail * (uint64)st.f_frsize;
+	}
 #endif
 }
 

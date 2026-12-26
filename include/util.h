@@ -200,6 +200,7 @@ void set_idle_priority(void);
 uint64 get_file_size(char *name);
 uint64 get_ram_size(void);
 uint64 get_avail_ram_size(void);
+uint64 get_fs_avail_bytes(const char *path);
 
 libhandle_t load_dynamic_lib(const char *libname);
 void unload_dynamic_lib(libhandle_t h);

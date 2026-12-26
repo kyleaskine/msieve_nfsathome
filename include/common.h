@@ -397,6 +397,13 @@ void read_cycles(msieve_obj *obj,
 		uint32 dependency,
 		uint32 *colperm);
 
+void read_cycles_file(msieve_obj *obj,
+		const char *filename,
+		uint32 *num_cycles_out,
+		la_col_t **cycle_list_out,
+		uint32 dependency,
+		uint32 *colperm);
+
 /*-------------- MISCELLANEOUS STUFF ----------------------------------*/
 
 #define POSITIVE 0

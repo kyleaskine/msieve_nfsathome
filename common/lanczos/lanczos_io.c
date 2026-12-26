@@ -318,7 +318,8 @@ void dump_matrix(msieve_obj *obj,
 }
 
 /*--------------------------------------------------------------------*/
-void read_cycles(msieve_obj *obj,
+void read_cycles_file(msieve_obj *obj,
+		const char *filename,
 		uint32 *num_cycles_out,
 		la_col_t **cycle_list_out,
 		uint32 dependency,
@@ -339,10 +340,10 @@ void read_cycles(msieve_obj *obj,
 		exit(-1);
 	}
 
-	sprintf(buf, "%s.cyc", obj->savefile.name);
-	cycle_fp = fopen(buf, "rb");
+	cycle_fp = fopen(filename, "rb");
 	if (cycle_fp == NULL) {
-		logprintf(obj, "error: read_cycles can't open cycle file\n");
+		logprintf(obj, "error: read_cycles can't open cycle file '%s'\n",
+				filename);
 		exit(-1);
 	}
 
@@ -474,6 +475,19 @@ void read_cycles(msieve_obj *obj,
 	*num_cycles_out = num_cycles;
 	*cycle_list_out = (la_col_t *)xrealloc(cycle_list,
 				num_cycles * sizeof(la_col_t));
+}
+
+/*--------------------------------------------------------------------*/
+void read_cycles(msieve_obj *obj,
+		uint32 *num_cycles_out,
+		la_col_t **cycle_list_out,
+		uint32 dependency,
+		uint32 *colperm) {
+	char buf[256];
+
+	sprintf(buf, "%s.cyc", obj->savefile.name);
+	read_cycles_file(obj, buf, num_cycles_out, cycle_list_out,
+			dependency, colperm);
 }
 /*--------------------------------------------------------------------*/
 static int compare_uint32(const void *x, const void *y) {

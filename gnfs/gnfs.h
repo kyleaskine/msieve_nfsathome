@@ -390,6 +390,18 @@ void nfs_read_cycles(msieve_obj *obj, factor_base_t *fb, uint32 *ncols,
 			relation_t **relation_list, uint32 compress,
 			uint32 dependency);
 
+/* Inspect a cycle file's header for rmap requirements (returns 0 on
+   success, -1 if unreadable). */
+int nfs_cycle_file_rmap_info(msieve_obj *obj, const char *filename,
+			uint32 *require_rmap_out, uint64 *generation_out);
+
+/* Read a sorted list of unique dense relation IDs from the savefile
+   into *rlist_out in a single pass. */
+void nfs_read_relations_by_id(msieve_obj *obj, factor_base_t *fb,
+			const uint32 *relidx_list, uint32 num_unique_relidx,
+			uint32 require_rmap, uint64 expected_rmap_gen,
+			relation_t **rlist_out, uint32 compress);
+
 void nfs_free_relation_list(relation_t *rlist, uint32 num_relations);
 
 #ifdef __cplusplus

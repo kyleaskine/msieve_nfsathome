@@ -719,6 +719,232 @@ static void build_matrix(msieve_obj *obj, mpz_t n) {
 }
 
 /*------------------------------------------------------------------*/
+static int compare_uint32_gf2(const void *x, const void *y) {
+	const uint32 *xx = (const uint32 *)x;
+	const uint32 *yy = (const uint32 *)y;
+	if (*xx < *yy)
+		return -1;
+	if (*xx > *yy)
+		return 1;
+	return 0;
+}
+
+static int collect_cycle_file_relids(msieve_obj *obj, const char *filename,
+				hashtable_t *unique_relidx,
+				uint32 *num_cycles_out) {
+	FILE *fp;
+	uint32 first, num_cycles, i;
+	uint32 rel_index[MAX_COL_IDEALS];
+
+	*num_cycles_out = 0;
+	fp = fopen(filename, "rb");
+	if (fp == NULL)
+		return -1;
+
+	if (fread(&first, sizeof(uint32), 1, fp) != 1) {
+		fclose(fp);
+		return -1;
+	}
+	if (first == CYCLE_FILE_MAGIC) {
+		uint32 version, flags;
+		uint64 generation;
+		if (fread(&version, sizeof(uint32), 1, fp) != 1 ||
+		    fread(&flags, sizeof(uint32), 1, fp) != 1 ||
+		    fread(&num_cycles, sizeof(uint32), 1, fp) != 1 ||
+		    fread(&generation, sizeof(uint64), 1, fp) != 1 ||
+		    version != CYCLE_FILE_VERSION) {
+			fclose(fp);
+			return -1;
+		}
+		(void)flags;
+		(void)generation;
+	}
+	else {
+		num_cycles = first;
+	}
+
+	for (i = 0; i < num_cycles; i++) {
+		uint32 num_rel, j;
+		if (fread(&num_rel, sizeof(uint32), 1, fp) != 1 ||
+		    num_rel == 0 || num_rel > MAX_COL_IDEALS ||
+		    fread(rel_index, sizeof(uint32), (size_t)num_rel, fp) != num_rel) {
+			fclose(fp);
+			return -1;
+		}
+		for (j = 0; j < num_rel; j++)
+			hashtable_find(unique_relidx, rel_index + j, NULL, NULL);
+	}
+	if (ferror(fp) || fclose(fp) != 0)
+		return -1;
+
+	*num_cycles_out = num_cycles;
+	(void)obj;
+	return 0;
+}
+
+static void remap_cycles_by_id(msieve_obj *obj, uint32 num_cycles,
+				la_col_t *cycle_list,
+				const uint32 *relidx_list,
+				uint32 num_relations) {
+	int64 ci;
+
+	if (num_relations == 0 || relidx_list == NULL) {
+		logprintf(obj, "error: cannot remap cycles without relations\n");
+		exit(-1);
+	}
+
+#ifdef HAVE_OMP
+#pragma omp parallel for schedule(static)
+#endif
+	for (ci = 0; ci < (int64)num_cycles; ci++) {
+		la_col_t *c = cycle_list + ci;
+		uint32 j;
+		for (j = 0; j < c->cycle.num_relations; j++) {
+			uint32 *loc = (uint32 *)bsearch(
+					c->cycle.list + j,
+					relidx_list,
+					(size_t)num_relations,
+					sizeof(uint32),
+					compare_uint32_gf2);
+			if (loc == NULL) {
+				logprintf(obj, "error: cannot locate relation %u\n",
+						c->cycle.list[j]);
+				exit(-1);
+			}
+			c->cycle.list[j] = (uint32)(loc - relidx_list);
+		}
+	}
+}
+
+static int build_density_from_shared(msieve_obj *obj,
+				const char *cyc_path,
+				const char *init_path,
+				const uint32 *relidx_list,
+				uint32 num_union_rels,
+				relation_t *rlist,
+				uint32 num_dense_rows,
+				ideal_t *small_ideals,
+				uint32 num_small_ideals,
+				uint32 qcb_size) {
+	uint32 num_cycles = 0;
+	la_col_t *cycle_list = NULL;
+	FILE *matrix_fp;
+
+	read_cycles_file(obj, cyc_path, &num_cycles, &cycle_list, 0, NULL);
+	remap_cycles_by_id(obj, num_cycles, cycle_list,
+			relidx_list, num_union_rels);
+
+	matrix_fp = fopen(init_path, "w+b");
+	if (matrix_fp == NULL) {
+		logprintf(obj, "error: can't open matrix file '%s'\n", init_path);
+		free_cycle_list(cycle_list, num_cycles);
+		return -1;
+	}
+	build_matrix_core(obj, cycle_list, num_cycles, rlist,
+			num_union_rels, num_dense_rows,
+			small_ideals, num_small_ideals,
+			qcb_size, matrix_fp);
+	free_cycle_list(cycle_list, num_cycles);
+	if (fflush(matrix_fp) != 0 || ferror(matrix_fp) || fclose(matrix_fp) != 0) {
+		logprintf(obj, "error: can't finalize initial matrix file '%s'\n",
+				init_path);
+		remove(init_path);
+		return -1;
+	}
+	return 0;
+}
+
+static void finalize_density_matrix(msieve_obj *obj,
+				const char *init_path,
+				int dsuffix);
+
+static void build_single_density_standalone(msieve_obj *obj, mpz_t n,
+				int dsuffix) {
+	char src[512], dst[512], work_matrix[256];
+
+	logprintf(obj, "building matrix for density %d\n", dsuffix);
+
+	snprintf(src, sizeof(src), "%s.cyc.%d", obj->savefile.name, dsuffix);
+	snprintf(dst, sizeof(dst), "%s.cyc", obj->savefile.name);
+	if (rename(src, dst) != 0) {
+		logprintf(obj, "error: cannot rename '%s'\n", src);
+		return;
+	}
+
+	build_matrix(obj, n);
+
+	snprintf(src, sizeof(src), "%s.cyc", obj->savefile.name);
+	snprintf(dst, sizeof(dst), "%s.cyc.%d", obj->savefile.name, dsuffix);
+	rename(src, dst);
+
+	get_matrix_work_name(obj, work_matrix, sizeof(work_matrix));
+	finalize_density_matrix(obj, work_matrix, dsuffix);
+}
+
+static uint32 matrix_work_is_final(msieve_obj *obj, const char *work_matrix);
+
+static void finalize_density_matrix(msieve_obj *obj,
+				const char *init_path,
+				int dsuffix) {
+	char src[512], dst[512];
+	uint32 nrows = 0, num_dense_rows = 0, ncols = 0, i;
+	uint64 sparse_weight;
+	la_col_t *cols = NULL;
+
+	snprintf(src, sizeof(src), "%s.cyc.%d", obj->savefile.name, dsuffix);
+	snprintf(dst, sizeof(dst), "%s.cyc", obj->savefile.name);
+	if (rename(src, dst) != 0) {
+		logprintf(obj, "error: cannot rename '%s'\n", src);
+		if (!matrix_work_is_final(obj, init_path))
+			remove(init_path);
+		return;
+	}
+
+	read_matrix_from(obj, init_path, &nrows, NULL, NULL,
+			&num_dense_rows, &ncols, NULL, NULL,
+			&cols, NULL, NULL);
+	read_cycles(obj, &ncols, &cols, 0, NULL);
+	count_matrix_nonzero(obj, nrows, num_dense_rows, ncols, cols);
+	sparse_weight = reduce_matrix(obj, &nrows, num_dense_rows,
+			&ncols, cols, NUM_EXTRA_RELATIONS);
+
+	if (ncols == 0) {
+		logprintf(obj, "density %d: matrix corrupt, skipping\n", dsuffix);
+		free(cols);
+		if (!matrix_work_is_final(obj, init_path))
+			remove(init_path);
+		snprintf(src, sizeof(src), "%s.cyc", obj->savefile.name);
+		snprintf(dst, sizeof(dst), "%s.cyc.%d", obj->savefile.name, dsuffix);
+		rename(src, dst);
+		return;
+	}
+
+	dump_matrix(obj, nrows, num_dense_rows, ncols, cols, sparse_weight);
+
+	if (!matrix_work_is_final(obj, init_path))
+		remove(init_path);
+
+	for (i = 0; i < ncols; i++) {
+		free(cols[i].data);
+		free(cols[i].cycle.list);
+	}
+	free(cols);
+
+	snprintf(src, sizeof(src), "%s.cyc", obj->savefile.name);
+	snprintf(dst, sizeof(dst), "%s.cyc.%d", obj->savefile.name, dsuffix);
+	rename(src, dst);
+
+	snprintf(src, sizeof(src), "%s.mat", obj->savefile.name);
+	snprintf(dst, sizeof(dst), "%s.mat.%d", obj->savefile.name, dsuffix);
+	rename(src, dst);
+
+	snprintf(src, sizeof(src), "%s.mat.idx", obj->savefile.name);
+	snprintf(dst, sizeof(dst), "%s.mat.idx.%d", obj->savefile.name, dsuffix);
+	if (access(src, F_OK) == 0)
+		rename(src, dst);
+}
+
+/*------------------------------------------------------------------*/
 static int install_density(msieve_obj *obj, int dsuffix) {
 
 	/* install msieve.dat.cyc.NNN and .mat.NNN (and .mat.idx.NNN) under
@@ -1064,83 +1290,313 @@ uint32 nfs_solve_linear_system(msieve_obj *obj, mpz_t n) {
 
 			logprintf(obj, "found %u density files\n", amb_ndensities);
 
-			for (di = 0; di < amb_ndensities; di++) {
-				char src[512], dst[512];
-				int dsuffix = (int)(amb_densities[di] + 0.5);
+			/* When building multiple densities whose cycle files
+			   share the same rmap generation, load the union of
+			   relations and compute QCB once instead of rescanning
+			   the savefile for every density. */
+			{
+				int shared_ok = (amb_ndensities > 1);
+				uint32 shared_req = 0;
+				uint64 shared_gen = UINT64_MAX;
+				uint32 num_union_rels = 0;
+				uint32 *relidx_list = NULL;
 
-				logprintf(obj, "building matrix for density %d\n", dsuffix);
+				if (shared_ok) {
+					hashtable_t unique_relidx;
+					hashtable_init(&unique_relidx, 1, 1);
 
-				sprintf(src, "%s.cyc.%d", obj->savefile.name, dsuffix);
-				sprintf(dst, "%s.cyc", obj->savefile.name);
-				if (rename(src, dst) != 0) {
-					logprintf(obj, "error: cannot rename '%s'\n", src);
-					continue;
+					for (di = 0; di < amb_ndensities; di++) {
+						char cyc_path[512];
+						uint32 req = 0, nc = 0;
+						uint64 gen = UINT64_MAX;
+						int dsuffix = (int)(amb_densities[di] + 0.5);
+
+						snprintf(cyc_path, sizeof(cyc_path),
+							"%s.cyc.%d",
+							obj->savefile.name, dsuffix);
+						if (nfs_cycle_file_rmap_info(obj, cyc_path,
+								&req, &gen) != 0) {
+							shared_ok = 0;
+							break;
+						}
+						if (di == 0) {
+							shared_req = req;
+							shared_gen = gen;
+						}
+						else if (req != shared_req ||
+							 (req && gen != shared_gen)) {
+							shared_ok = 0;
+							break;
+						}
+						if (collect_cycle_file_relids(obj, cyc_path,
+								&unique_relidx, &nc) != 0) {
+							shared_ok = 0;
+							break;
+						}
+						(void)nc;
+					}
+
+					if (shared_ok) {
+						hashtable_close(&unique_relidx);
+						num_union_rels = hashtable_get_num(&unique_relidx);
+						if (num_union_rels == 0) {
+							shared_ok = 0;
+						}
+						else {
+							uint32 *entry = (uint32 *)hashtable_get_first(&unique_relidx);
+							uint32 ui;
+							relidx_list = (uint32 *)xmalloc(
+								(size_t)num_union_rels *
+								sizeof(uint32));
+							for (ui = 0; ui < num_union_rels; ui++) {
+								relidx_list[ui] = *entry;
+								entry = (uint32 *)hashtable_get_next(
+									&unique_relidx, entry);
+							}
+							qsort(relidx_list,
+								(size_t)num_union_rels,
+								sizeof(uint32),
+								compare_uint32_gf2);
+						}
+					}
+					hashtable_free(&unique_relidx);
 				}
 
-				cols = NULL;
-				build_matrix(obj, n);
-
-				/* the build wrote its copy wherever
-				   get_matrix_work_name() says, which is scratch
-				   when one is configured */
-
-				get_matrix_work_name(obj, work_matrix,
-						sizeof(work_matrix));
-				read_matrix_from(obj, work_matrix, &nrows, NULL,
-						NULL, &num_dense_rows, &ncols,
-						NULL, NULL, &cols, NULL, NULL);
-				read_cycles(obj, &ncols, &cols, 0, NULL);
-				count_matrix_nonzero(obj, nrows, num_dense_rows,
-						ncols, cols);
-				sparse_weight = reduce_matrix(obj, &nrows,
-						num_dense_rows, &ncols, cols,
-						NUM_EXTRA_RELATIONS);
-
-				if (ncols == 0) {
-					logprintf(obj, "density %d: matrix corrupt, skipping\n",
-							dsuffix);
-					free(cols);
-					if (!matrix_work_is_final(obj, work_matrix))
-						remove(work_matrix);
-					/* put .cyc back */
-					sprintf(src, "%s.cyc", obj->savefile.name);
-					sprintf(dst, "%s.cyc.%d", obj->savefile.name, dsuffix);
-					rename(src, dst);
-					continue;
+				if (shared_ok) {
+					uint64 avail_before = get_avail_ram_size();
+					uint64 est_rlist_bytes = (uint64)num_union_rels * 120;
+					if (avail_before > 0 &&
+					    est_rlist_bytes > (avail_before / 10) * 8) {
+						logprintf(obj, "union relation list "
+							"(~%.1f MB) too large for available "
+							"RAM (%.1f MB); building densities "
+							"individually\n",
+							(double)est_rlist_bytes / 1048576,
+							(double)avail_before / 1048576);
+						shared_ok = 0;
+					}
 				}
 
-				dump_matrix(obj, nrows, num_dense_rows,
-						ncols, cols, sparse_weight);
+				if (shared_ok) {
+					factor_base_t fb;
+					ideal_t *small_ideals;
+					uint32 num_small_ideals = 0, max_small_ideal = 0;
+					uint32 qcb_size, num_dense_rows_sh;
+					relation_t *rlist = NULL;
+					uint64 avail_ram, init0_bytes, max_init_bytes, est_mat_ram;
+					int keep_rlist_in_ram;
+					char cyc0_path[512];
+					int d0 = (int)(amb_densities[0] + 0.5);
 
-				/* the unreduced copy has served its purpose; when
-				   it lived on scratch it is a separate file from
-				   the one dump_matrix() just wrote */
+					logprintf(obj, "%u densities need %u unique "
+						"relations in total; loading savefile once\n",
+						amb_ndensities, num_union_rels);
 
-				if (!matrix_work_is_final(obj, work_matrix))
-					remove(work_matrix);
+					memset(&fb, 0, sizeof(fb));
+					mpz_poly_init(&fb.rfb.poly);
+					mpz_poly_init(&fb.afb.poly);
+					if (read_poly(obj, n, &fb.rfb.poly,
+							&fb.afb.poly, NULL)) {
+						printf("error: failed to read NFS polynomials\n");
+						exit(-1);
+					}
+					small_ideals = fill_small_ideals(&fb,
+							&num_small_ideals,
+							&max_small_ideal);
+					nfs_read_relations_by_id(obj, &fb,
+							relidx_list, num_union_rels,
+							shared_req, shared_gen,
+							&rlist, 1);
+					qcb_size = fill_qcb(obj, &fb.afb.poly,
+							rlist, num_union_rels);
+					{
+						uint64 dense = (uint64)qcb_size + 2 +
+								num_small_ideals;
+						if (dense > UINT32_MAX) {
+							logprintf(obj, "error: dense matrix "
+								"row count exceeds 32 bits\n");
+							exit(-1);
+						}
+						num_dense_rows_sh = (uint32)dense;
+					}
 
-				for (i = 0; i < ncols; i++) {
-					free(cols[i].data);
-					free(cols[i].cycle.list);
+					/* Build the first density's initial matrix
+					   and stat its real on-disk size to size
+					   the RAM and scratch-space checks accurately. */
+					get_matrix_work_name(obj, work_matrix,
+							sizeof(work_matrix));
+					snprintf(cyc0_path, sizeof(cyc0_path),
+						"%s.cyc.%d", obj->savefile.name, d0);
+					logprintf(obj, "preparing initial matrix for "
+						"density %d\n", d0);
+					if (build_density_from_shared(obj,
+							cyc0_path, work_matrix,
+							relidx_list, num_union_rels,
+							rlist, num_dense_rows_sh,
+							small_ideals, num_small_ideals,
+							qcb_size) != 0) {
+						exit(-1);
+					}
+
+					init0_bytes = get_file_size(work_matrix);
+					{
+						double td0 = amb_densities[0] > 1.0 ?
+								amb_densities[0] : 1.0;
+						double td_max = amb_densities[amb_ndensities - 1] > td0 ?
+								amb_densities[amb_ndensities - 1] : td0;
+						max_init_bytes = (uint64)((double)init0_bytes *
+								(td_max / td0));
+						if (max_init_bytes < init0_bytes)
+							max_init_bytes = init0_bytes;
+					}
+					/* In-memory unreduced matrix + cycle.list +
+					   malloc overhead is conservatively ~2x the
+					   on-disk initial matrix size. */
+					est_mat_ram = max_init_bytes * 2;
+					avail_ram = get_avail_ram_size();
+					keep_rlist_in_ram = (avail_ram > 0 &&
+						est_mat_ram > 0 &&
+						avail_ram >= est_mat_ram +
+							     est_mat_ram / 2);
+
+					if (keep_rlist_in_ram) {
+						logprintf(obj, "building matrix for "
+							"density %d\n", d0);
+						finalize_density_matrix(obj,
+							work_matrix, d0);
+
+						for (di = 1; di < amb_ndensities; di++) {
+							char cyc_path[512];
+							int dsuffix = (int)(amb_densities[di] + 0.5);
+
+							logprintf(obj, "building matrix for "
+								"density %d\n", dsuffix);
+							snprintf(cyc_path, sizeof(cyc_path),
+								"%s.cyc.%d",
+								obj->savefile.name, dsuffix);
+							if (build_density_from_shared(obj,
+									cyc_path, work_matrix,
+									relidx_list, num_union_rels,
+									rlist, num_dense_rows_sh,
+									small_ideals, num_small_ideals,
+									qcb_size) != 0) {
+								exit(-1);
+							}
+							finalize_density_matrix(obj,
+								work_matrix, dsuffix);
+						}
+						nfs_free_relation_list(rlist, num_union_rels);
+						free(relidx_list);
+						free(small_ideals);
+						mpz_poly_free(&fb.rfb.poly);
+						mpz_poly_free(&fb.afb.poly);
+					}
+					else {
+						uint64 fs_avail = get_fs_avail_bytes(work_matrix);
+						uint64 needed_disk = (uint64)amb_ndensities *
+								max_init_bytes +
+								max_init_bytes / 2;
+						char init0_path[600];
+						int can_spill = (fs_avail > 0 &&
+								 needed_disk > 0 &&
+								 fs_avail >= needed_disk);
+
+						if (can_spill) {
+							snprintf(init0_path, sizeof(init0_path),
+								"%s.%d.init", work_matrix, d0);
+							if (rename(work_matrix, init0_path) != 0)
+								can_spill = 0;
+						}
+
+						if (can_spill) {
+							/* Tight RAM with sufficient scratch
+							   disk: spill all initial matrices
+							   and free rlist before reduce_matrix. */
+							for (di = 1; di < amb_ndensities; di++) {
+								char cyc_path[512], init_path[600];
+								int dsuffix = (int)(amb_densities[di] + 0.5);
+
+								logprintf(obj, "preparing initial matrix "
+									"for density %d\n", dsuffix);
+								snprintf(cyc_path, sizeof(cyc_path),
+									"%s.cyc.%d",
+									obj->savefile.name, dsuffix);
+								snprintf(init_path, sizeof(init_path),
+									"%s.%d.init",
+									work_matrix, dsuffix);
+								if (build_density_from_shared(obj,
+										cyc_path, init_path,
+										relidx_list, num_union_rels,
+										rlist, num_dense_rows_sh,
+										small_ideals, num_small_ideals,
+										qcb_size) != 0) {
+									uint32 dj;
+									for (dj = 0; dj < di; dj++) {
+										char rm_path[600];
+										int rms = (int)(amb_densities[dj] + 0.5);
+										snprintf(rm_path, sizeof(rm_path),
+											"%s.%d.init",
+											work_matrix, rms);
+										remove(rm_path);
+									}
+									exit(-1);
+								}
+							}
+							nfs_free_relation_list(rlist, num_union_rels);
+							free(relidx_list);
+							free(small_ideals);
+							mpz_poly_free(&fb.rfb.poly);
+							mpz_poly_free(&fb.afb.poly);
+
+							for (di = 0; di < amb_ndensities; di++) {
+								char init_path[600];
+								int dsuffix = (int)(amb_densities[di] + 0.5);
+
+								logprintf(obj, "building matrix for "
+									"density %d\n", dsuffix);
+								snprintf(init_path, sizeof(init_path),
+									"%s.%d.init",
+									work_matrix, dsuffix);
+								finalize_density_matrix(obj,
+									init_path, dsuffix);
+							}
+						}
+						else {
+							/* Tight RAM and tight scratch space:
+							   free rlist now, finalize density 0,
+							   and build remaining densities one
+							   at a time. */
+							logprintf(obj, "tight RAM and insufficient "
+								"scratch space for %u initial "
+								"matrices; freeing shared relations "
+								"after density %d\n",
+								amb_ndensities, d0);
+							nfs_free_relation_list(rlist, num_union_rels);
+							free(relidx_list);
+							free(small_ideals);
+							mpz_poly_free(&fb.rfb.poly);
+							mpz_poly_free(&fb.afb.poly);
+
+							logprintf(obj, "building matrix for "
+								"density %d\n", d0);
+							finalize_density_matrix(obj,
+								work_matrix, d0);
+
+							for (di = 1; di < amb_ndensities; di++) {
+								int dsuffix = (int)(amb_densities[di] + 0.5);
+								build_single_density_standalone(
+									obj, n, dsuffix);
+							}
+						}
+					}
 				}
-				free(cols);
-				cols = NULL;
-
-				/* rename .cyc -> .cyc.NNN */
-				sprintf(src, "%s.cyc", obj->savefile.name);
-				sprintf(dst, "%s.cyc.%d", obj->savefile.name, dsuffix);
-				rename(src, dst);
-
-				/* rename .mat -> .mat.NNN */
-				sprintf(src, "%s.mat", obj->savefile.name);
-				sprintf(dst, "%s.mat.%d", obj->savefile.name, dsuffix);
-				rename(src, dst);
-
-				/* rename .mat.idx -> .mat.idx.NNN if present */
-				sprintf(src, "%s.mat.idx", obj->savefile.name);
-				sprintf(dst, "%s.mat.idx.%d", obj->savefile.name, dsuffix);
-				if (access(src, F_OK) == 0)
-					rename(src, dst);
+				else {
+					free(relidx_list);
+					for (di = 0; di < amb_ndensities; di++) {
+						int dsuffix = (int)(amb_densities[di] + 0.5);
+						build_single_density_standalone(obj, n, dsuffix);
+					}
+				}
 			}
 		} else {
 			/* build the initial matrix that is the output from

@@ -188,6 +188,18 @@ int32 filter_make_relsets(msieve_obj *obj, filter_t *filter,
 /* perform post-processing optimizations on the collection of cycles
    found by the merge phase */
 
+#define POSTPROC_CYCLE_BINS 9
+
+typedef struct {
+	uint32 start_relations;
+	uint32 pruned_relations;
+	double mem_mb;
+	uint32 cycle_bins[POSTPROC_CYCLE_BINS + 2];
+	uint32 heaviest_cycle;
+} postproc_stats_t;
+
+void filter_postproc_relsets_core(merge_t *merge, postproc_stats_t *stats);
+void filter_postproc_log_stats(msieve_obj *obj, const postproc_stats_t *stats);
 void filter_postproc_relsets(msieve_obj *obj, merge_t *merge);
 
 /* Save the relation sets as they stand just before the full merge, and
@@ -208,6 +220,7 @@ void filter_merge_checkpoint_commit(msieve_obj *obj, const char *path,
 				uint32 keep);
 
 void filter_free_relsets(merge_t *merge);
+size_t filter_merge_mem_bytes(const merge_t *merge);
 
 void filter_dump_relsets(msieve_obj *obj, merge_t *merge, const char *suffix);
 

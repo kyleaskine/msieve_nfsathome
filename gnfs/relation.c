@@ -548,19 +548,21 @@ typedef struct {
 	uint32 count;
 } relcount_t;
 
-static uint32 cycle_requires_rmap(msieve_obj *obj, uint64 *generation) {
-	char filename[256];
+int nfs_cycle_file_rmap_info(msieve_obj *obj, const char *filename,
+			uint32 *require_rmap_out, uint64 *generation_out) {
 	FILE *fp;
 	uint32 first, version, flags, num_cycles;
 	uint64 gen;
-	*generation = UINT64_MAX;
-	sprintf(filename, "%s.cyc", obj->savefile.name);
+
+	(void)obj;
+	*require_rmap_out = 0;
+	*generation_out = UINT64_MAX;
 	fp = fopen(filename, "rb");
 	if (fp == NULL)
-		return 0;
+		return -1;
 	if (fread(&first, sizeof(uint32), 1, fp) != 1) {
 		fclose(fp);
-		return 0;
+		return -1;
 	}
 	if (first != CYCLE_FILE_MAGIC) {
 		fclose(fp);
@@ -572,22 +574,31 @@ static uint32 cycle_requires_rmap(msieve_obj *obj, uint64 *generation) {
 	    fread(&gen, sizeof(uint64), 1, fp) != 1 ||
 	    version != CYCLE_FILE_VERSION) {
 		fclose(fp);
-		logprintf(obj, "error: invalid versioned cycle-file header\n");
-		exit(-1);
+		return -1;
 	}
 	fclose(fp);
 	(void)num_cycles;
-	*generation = gen;
-	return (flags & CYCLE_FLAG_RMAP_REQUIRED) != 0;
+	*require_rmap_out = (flags & CYCLE_FLAG_RMAP_REQUIRED) != 0;
+	*generation_out = gen;
+	return 0;
+}
+
+static uint32 cycle_requires_rmap(msieve_obj *obj, uint64 *generation) {
+	char filename[256];
+	uint32 required = 0;
+	sprintf(filename, "%s.cyc", obj->savefile.name);
+	if (nfs_cycle_file_rmap_info(obj, filename, &required, generation) != 0)
+		return 0;
+	return required;
 }
 
 static uint64 *load_source_relation_numbers(msieve_obj *obj,
-					 uint32 *dense_relidx,
-					 uint32 num_relidx) {
+					 const uint32 *dense_relidx,
+					 uint32 num_relidx,
+					 uint32 required,
+					 uint64 expected_generation) {
 	uint32 i;
 	uint64 *source_relidx;
-	uint64 expected_generation;
-	uint32 required = cycle_requires_rmap(obj, &expected_generation);
 	nfs_rmap_reader_t map;
 	int map_open;
 
@@ -630,7 +641,7 @@ static uint64 *load_source_relation_numbers(msieve_obj *obj,
 
 typedef struct {
 	savefile_t *savefile;
-	uint32 *relidx_list;
+	const uint32 *relidx_list;
 	uint64 *source_relidx_list;
 	uint32 num_unique_relidx;
 	uint32 next_idx;        /* relations handed out so far */
@@ -691,24 +702,19 @@ static void cyc_read_batch(msieve_obj *obj, cyc_reader_t *r, char *buf,
 }
 
 /*--------------------------------------------------------------------*/
-static void nfs_get_cycle_relations(msieve_obj *obj,
-				factor_base_t *fb, uint32 num_cycles,
-				la_col_t *cycle_list,
-				uint32 *num_relations_out,
+void nfs_read_relations_by_id(msieve_obj *obj, factor_base_t *fb,
+				const uint32 *relidx_list,
+				uint32 num_unique_relidx,
+				uint32 require_rmap,
+				uint64 expected_rmap_gen,
 				relation_t **rlist_out,
-				uint32 compress,
-				uint32 dependency) {
+				uint32 compress) {
 	uint32 i, j;
 	char *buf;
 	relation_t *rlist;
 	savefile_t *savefile = &obj->savefile;
-
-	hashtable_t unique_relidx;
-	uint32 num_unique_relidx;
 	uint32 expected_relidx;
-	uint32 *relidx_list;
 	uint64 *source_relidx_list;
-	relcount_t *entry;
 
 	uint32 *my_dense_relation;
 	uint64 *my_source_relation;
@@ -726,6 +732,10 @@ static void nfs_get_cycle_relations(msieve_obj *obj,
 	uint32 batch = 1024 * obj->num_threads;
 	uint32 num_relations_read;
 
+	if (num_unique_relidx == 0) {
+		*rlist_out = NULL;
+		return;
+	}
 	if (batch < 1) batch = 1;
 
 	my_dense_relation = (uint32 *)malloc(batch * sizeof(uint32));
@@ -746,66 +756,10 @@ static void nfs_get_cycle_relations(msieve_obj *obj,
 		mpz_init(scratch[i]);
 	}
 
-	hashtable_init(&unique_relidx,
-			(uint32)WORDS_IN(relcount_t),
-			(uint32)1);
-
-	for (i = 0; i < num_cycles; i++) {
-		la_col_t *c = cycle_list + i;
-		uint32 num_relations = c->cycle.num_relations;
-		uint32 *list = c->cycle.list;
-
-		for (j = 0; j < num_relations; j++) {
-			uint32 already_seen;
-			entry = (relcount_t *)hashtable_find(
-						&unique_relidx, list + j,
-						NULL, &already_seen);
-			if (!already_seen)
-				entry->count = 1;
-			else
-				entry->count++;
-		}
-	}
-
-	hashtable_close(&unique_relidx);
-	num_unique_relidx = hashtable_get_num(&unique_relidx);
-	entry = (relcount_t *)hashtable_get_first(&unique_relidx);
-	relidx_list = unique_relidx.match_array;
-
-	for (i = j = 0; i < num_unique_relidx; i++) {
-		if (dependency == 0 || entry->count % 2 != 0)
-			relidx_list[j++] = entry->relidx;
-		entry = (relcount_t *)hashtable_get_next(&unique_relidx, entry);
-	}
-	num_unique_relidx = j;
-
-	qsort(relidx_list, (size_t)num_unique_relidx,
-		sizeof(uint32), compare_uint32);
-
-	logprintf(obj, "cycles contain %u unique relations\n",
-				num_unique_relidx);
-	if (num_unique_relidx == 0) {
-		*num_relations_out = 0;
-		*rlist_out = NULL;
-		hashtable_free(&unique_relidx);
-		for (i = 0; i < batch; i++) {
-			free(tmp_relation[i].factors);
-			mpz_clear(scratch[i]);
-		}
-		free(my_dense_relation);
-		free(my_source_relation);
-		free(my_dense_relation2);
-		free(my_source_relation2);
-		free(scratch);
-		free(tmp_factor_size);
-		free(tmp_relation);
-		free(buf);
-		free(buf2);
-		return;
-	}
-
 	source_relidx_list = load_source_relation_numbers(obj, relidx_list,
-							  num_unique_relidx);
+							  num_unique_relidx,
+							  require_rmap,
+							  expected_rmap_gen);
 
 	savefile_open(savefile, SAVEFILE_READ);
 	rlist = (relation_t *)xmalloc((size_t)num_unique_relidx * sizeof(relation_t));
@@ -880,10 +834,8 @@ static void nfs_get_cycle_relations(msieve_obj *obj,
 		exit(-1);
 	}
 
-	*num_relations_out = j;
 	logprintf(obj, "read %u relations\n", j);
 	savefile_close(savefile);
-	hashtable_free(&unique_relidx);
 	*rlist_out = rlist;
 	free(source_relidx_list);
 
@@ -900,6 +852,75 @@ static void nfs_get_cycle_relations(msieve_obj *obj,
 	free(tmp_relation);
 	free(buf);
 	free(buf2);
+}
+
+/*--------------------------------------------------------------------*/
+static void nfs_get_cycle_relations(msieve_obj *obj,
+				factor_base_t *fb, uint32 num_cycles,
+				la_col_t *cycle_list,
+				uint32 *num_relations_out,
+				relation_t **rlist_out,
+				uint32 compress,
+				uint32 dependency) {
+	uint32 i, j;
+	hashtable_t unique_relidx;
+	uint32 num_unique_relidx;
+	uint32 *relidx_list;
+	relcount_t *entry;
+	uint64 expected_generation = UINT64_MAX;
+	uint32 required;
+
+	hashtable_init(&unique_relidx,
+			(uint32)WORDS_IN(relcount_t),
+			(uint32)1);
+
+	for (i = 0; i < num_cycles; i++) {
+		la_col_t *c = cycle_list + i;
+		uint32 num_relations = c->cycle.num_relations;
+		uint32 *list = c->cycle.list;
+
+		for (j = 0; j < num_relations; j++) {
+			uint32 already_seen;
+			entry = (relcount_t *)hashtable_find(
+						&unique_relidx, list + j,
+						NULL, &already_seen);
+			if (!already_seen)
+				entry->count = 1;
+			else
+				entry->count++;
+		}
+	}
+
+	hashtable_close(&unique_relidx);
+	num_unique_relidx = hashtable_get_num(&unique_relidx);
+	entry = (relcount_t *)hashtable_get_first(&unique_relidx);
+	relidx_list = unique_relidx.match_array;
+
+	for (i = j = 0; i < num_unique_relidx; i++) {
+		if (dependency == 0 || entry->count % 2 != 0)
+			relidx_list[j++] = entry->relidx;
+		entry = (relcount_t *)hashtable_get_next(&unique_relidx, entry);
+	}
+	num_unique_relidx = j;
+
+	qsort(relidx_list, (size_t)num_unique_relidx,
+		sizeof(uint32), compare_uint32);
+
+	logprintf(obj, "cycles contain %u unique relations\n",
+				num_unique_relidx);
+	if (num_unique_relidx == 0) {
+		*num_relations_out = 0;
+		*rlist_out = NULL;
+		hashtable_free(&unique_relidx);
+		return;
+	}
+
+	required = cycle_requires_rmap(obj, &expected_generation);
+	nfs_read_relations_by_id(obj, fb, relidx_list, num_unique_relidx,
+				required, expected_generation,
+				rlist_out, compress);
+	*num_relations_out = num_unique_relidx;
+	hashtable_free(&unique_relidx);
 }
 
 /*--------------------------------------------------------------------*/
