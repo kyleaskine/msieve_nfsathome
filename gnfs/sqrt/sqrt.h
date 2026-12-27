@@ -25,6 +25,14 @@ uint32 get_prime_for_sqrt(mpz_poly_t *alg_poly,
 			  uint32 min_value,
 			  uint32 *q_out); 
 
+void *alg_sqrt_gpu_init(msieve_obj *obj);
+void alg_sqrt_gpu_free(msieve_obj *obj, void *gpu_ctx);
+
+void alg_square_root_ctx(msieve_obj *obj, mpz_poly_t *monic_alg_poly, 
+			mpz_t n, mpz_t c, mpz_t m1, mpz_t m0,
+			abpair_t *rlist, uint32 num_relations, 
+			uint32 check_q, mpz_t sqrt_a, void *gpu_ctx);
+
 void alg_square_root(msieve_obj *obj, mpz_poly_t *monic_alg_poly, 
 			mpz_t n, mpz_t c, mpz_t m1, mpz_t m0,
 			abpair_t *rlist, uint32 num_relations, 

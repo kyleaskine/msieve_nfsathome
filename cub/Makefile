@@ -48,12 +48,15 @@ DEPS = ./Makefile \
 	spmv_engine.cu \
 	spmv_engine.h \
 	spmv_format.h \
+	ntt_engine.cu \
+	ntt_engine.h \
 	$(CUB_DEPS)
 
 LIBNAME = sort_engine
 LIBNAME2 = spmv_engine
+LIBNAME3 = ntt_engine
 
-all: $(LIBNAME).$(EXT) $(LIBNAME2).$(EXT)
+all: $(LIBNAME).$(EXT) $(LIBNAME2).$(EXT) $(LIBNAME3).$(EXT)
 	touch built
 
 clean :
@@ -64,3 +67,6 @@ $(LIBNAME).$(EXT) : $(DEPS)
 
 $(LIBNAME2).$(EXT) : $(DEPS)
 	$(NVCC) $(SM_TARGETS) -o $@ spmv_engine.cu $(NVCCFLAGS) -DVBITS=$(VBITS) $(INC) -O3
+
+$(LIBNAME3).$(EXT) : $(DEPS)
+	$(NVCC) $(SM_TARGETS) -o $@ ntt_engine.cu $(NVCCFLAGS) $(INC) -O3

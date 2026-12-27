@@ -34,7 +34,10 @@ tiny matrices with a fake msieve and nvidia-smi (no GPU, about two minutes).
 `tools/test_lanczos_interrupt.py` checks that a stop
 signal right after the start or a `-ncr` restart defers to a valid check and
 checkpoint, and that `-nc3` is skipped after an interrupted solve (CPU builds,
-synthetic job). Build/run instructions
+synthetic job). `tools/test_ntt_engine.cu` verifies the CUDA NTT engine
+(`cub/ntt_engine.cu`) bit-for-bit against GMP for big-integer and signed
+polynomial multiplication (including power-of-2 boundaries, low-VRAM streaming,
+and optional 1.92B-bit `--huge --bench` tests). Build/run instructions
 are in those files. Actual NFS factorizations remain the end-to-end validation;
 Greg gates filtering changes on a byte-identical msieve.dat.cyc
 and msieve.dat.mat for the small and medium jobs under c:/dev/numbers on his
@@ -118,6 +121,8 @@ There are three internal code paths based on data size relative to RAM:
 
 **3. Square root (`-nc3`)** — `gnfs/sqrt/`
 - Processes each dependency from `.dep` to attempt factorization
+- `get_final_sqrt` (`gnfs/sqrt/sqrt_a.c`) uses a top-down remainder ladder (`prod_mod[k] = prod_mod[k+1] mod q^(2^k)`) so every `prod mod q` reduction has a 2:1 operand-to-modulus ratio on both CPU and GPU
+- When built with `CUDA=`, `alg_square_root` (`gnfs/sqrt/sqrt_a.c`) accelerates large big-integer multiplies, NTT-domain polynomial multiplies, and Barrett modular reductions on GPU via `cub/ntt_engine.cu` (3-prime 32-bit Montgomery NTT, exact up to 4.29B bits, persistent GPU arena + 64 MB pinned DtoH staging buffer reused across dependencies, opportunistic `omp_test_lock` CPU+GPU hybrid in `multiply_relations`, and automatic per-pair/CPU fallback if VRAM is unavailable; pass `-nc3 gpu_sqrt=0` to force CPU GMP, or `gpu_sqrt_mem=MB` to cap VRAM budget — required to enable GPU sqrt under MPI when `mpi_size > 1`). On RTX 5070 + 12T 9800X3D, real `-nc3` Newton iteration (`get_final_sqrt`) sped up **10–12×** (`c147` 235M bits: `31s → 3s`, end-to-end `106s → 33s`; `c156` 351M bits: `62s → 5s`, end-to-end `206s → 55s`)
 
 ### Custom additions (this fork)
 

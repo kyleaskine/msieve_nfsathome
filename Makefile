@@ -287,7 +287,8 @@ CUB_DEPS := $(call rwildcard,cub/cub/,*.cuh)
 # by an earlier CUDA build even when CUDA is not specified on the clean command.
 CUDA_ENGINE_OBJS = \
 	cub/sort_engine.o \
-	cub/spmv_engine.o
+	cub/spmv_engine.o \
+	cub/ntt_engine.o
 
 CUDA_EMBED_OBJS = \
 	stage1_core_fatbin_embed.o \
@@ -323,6 +324,7 @@ NFS_HDR = \
 	gnfs/poly/stage2/stage2.h \
 	gnfs/sieve/sieve.h \
 	gnfs/sqrt/sqrt.h \
+	cub/ntt_engine.h \
 	gnfs/gnfs.h
 
 NFS_GPU_HDR = \
@@ -497,6 +499,10 @@ cub/spmv_engine.o: cub/spmv_engine.cu cub/spmv_engine.h cub/spmv_format.h $(CUB_
 	$(NVCC) $(CUDA_FATBIN_GENCODE) $(CUDA_HOST_FLAGS) -O3 -DVBITS=$(VBITS) \
 		-I. -Icub -I"$(CUDA_ROOT)/include" -c -o $@ $<
 
+cub/ntt_engine.o: cub/ntt_engine.cu cub/ntt_engine.h cub/.build_config
+	$(NVCC) $(CUDA_FATBIN_GENCODE) $(CUDA_HOST_FLAGS) -O3 \
+		-I. -Icub -I"$(CUDA_ROOT)/include" -c -o $@ $<
+
 $(BIN2C): tools/bin2c.c
 	$(HOSTCC) -O2 -o $@ $<
 
@@ -517,7 +523,8 @@ lanczos_kernel_ptx_embed.c: lanczos_kernel.ptx $(BIN2C)
 else
 # cub/Makefile takes bare SM numbers, comma-separated (sm=86,120)
 cub/built: cub/Makefile cub/spmv_engine.cu cub/spmv_engine.h \
-		cub/spmv_format.h cub/sort_engine.cu cub/sort_engine.h cub/.build_config
+		cub/spmv_format.h cub/sort_engine.cu cub/sort_engine.h \
+		cub/ntt_engine.cu cub/ntt_engine.h cub/.build_config
 	cd cub && make WIN=$(WIN) WIN64=$(WIN64) VBITS=$(VBITS) \
 		sm=$(subst $(space),$(comma),$(CUDA_ARCH_LIST)) && cd ..
 endif

@@ -432,6 +432,8 @@ uint32 nfs_find_factors(msieve_obj *obj, mpz_t n,
 	uint32 dep_lower = 1;
 	uint32 dep_upper = 64;
 	uint32 factor_found = 0;
+	void *gpu_ctx = NULL;
+	int gpu_inited = 0;
 	time_t cpu_time;
 
 	logprintf(obj, "\n");
@@ -608,12 +610,19 @@ uint32 nfs_find_factors(msieve_obj *obj, mpz_t n,
 
 		/* perform the major work: the algebraic square root.
 		   Note that to conserve memory, abpairs is freed in
-		   the following call */
+		   the following call. Reuse one GPU NTT context across
+		   dependencies so the VRAM arena and pinned buffers
+		   stay warm instead of churning per dependency. */
 
+		if (!gpu_inited) {
+			gpu_ctx = alg_sqrt_gpu_init(obj);
+			gpu_inited = 1;
+		}
 		mpz_set_ui(sqrt_a, 0);
-		alg_square_root(obj, &monic_alg_poly, n, c, 
+		alg_square_root_ctx(obj, &monic_alg_poly, n, c, 
 				rpoly->coeff[1], rpoly->coeff[0], 
-				abpairs, num_relations, check_q, sqrt_a);
+				abpairs, num_relations, check_q, sqrt_a,
+				gpu_ctx);
 		if (mpz_sgn(sqrt_a) == 0) {
 			logprintf(obj, "algebraic square root failed\n");
 			continue;
@@ -716,6 +725,7 @@ uint32 nfs_find_factors(msieve_obj *obj, mpz_t n,
 	}
 
 finished:
+	alg_sqrt_gpu_free(obj, gpu_ctx);
 	savefile_unstage(obj);
 
 	cpu_time = time(NULL) - cpu_time;
