@@ -34,7 +34,9 @@ extern "C" {
 typedef struct merge_mem_pool_t merge_mem_pool_t;
 
 merge_mem_pool_t *merge_mem_pool_create(void);
+merge_mem_pool_t *merge_mem_pool_create_sized(size_t slab_bytes);
 void merge_mem_pool_destroy(merge_mem_pool_t *pool);
+void merge_mem_pool_absorb(merge_mem_pool_t *dst, merge_mem_pool_t *src);
 size_t merge_mem_pool_bytes(const merge_mem_pool_t *pool);
 uint32 *merge_mem_alloc(merge_mem_pool_t *pool, uint32 words);
 uint32 *merge_mem_realloc(merge_mem_pool_t *pool, uint32 *ptr,
@@ -70,6 +72,7 @@ typedef struct {
 } merge_aux_t;
 
 void merge_aux_init(merge_aux_t *aux, merge_mem_pool_t *data_pool);
+void merge_aux_reserve(merge_aux_t *aux, uint32 needed);
 void merge_aux_free(merge_aux_t *aux);
 
 /* structure for tracking ideals during merging. Each ideal

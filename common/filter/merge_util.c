@@ -42,9 +42,11 @@ typedef struct merge_pool_slab_t {
 
 struct merge_mem_pool_t {
 	void *free_list[MERGE_POOL_NUM_CLASSES];
+	void *free_tail[MERGE_POOL_NUM_CLASSES];
 	uint8 *next_block[MERGE_POOL_NUM_CLASSES];
 	size_t blocks_left[MERGE_POOL_NUM_CLASSES];
 	merge_pool_slab_t *slabs;
+	size_t slab_size;
 	size_t slab_bytes;
 	size_t external_bytes;
 };
@@ -66,12 +68,21 @@ static void merge_mem_free_class(merge_mem_pool_t *pool, uint32 *ptr,
 					uint32 idx) {
 	if (ptr == NULL)
 		return;
+	if (pool->free_list[idx] == NULL)
+		pool->free_tail[idx] = ptr;
 	*(void **)ptr = pool->free_list[idx];
 	pool->free_list[idx] = ptr;
 }
 
+merge_mem_pool_t *merge_mem_pool_create_sized(size_t slab_bytes) {
+	merge_mem_pool_t *pool = (merge_mem_pool_t *)xcalloc(
+			(size_t)1, sizeof(merge_mem_pool_t));
+	pool->slab_size = slab_bytes ? slab_bytes : MERGE_POOL_SLAB_BYTES;
+	return pool;
+}
+
 merge_mem_pool_t *merge_mem_pool_create(void) {
-	return (merge_mem_pool_t *)xcalloc((size_t)1, sizeof(merge_mem_pool_t));
+	return merge_mem_pool_create_sized(MERGE_POOL_SLAB_BYTES);
 }
 
 void merge_mem_pool_destroy(merge_mem_pool_t *pool) {
@@ -86,6 +97,57 @@ void merge_mem_pool_destroy(merge_mem_pool_t *pool) {
 		s = next;
 	}
 	free(pool);
+}
+
+void merge_mem_pool_absorb(merge_mem_pool_t *dst, merge_mem_pool_t *src) {
+	uint32 i;
+	if (src == NULL)
+		return;
+	if (dst == NULL) {
+		merge_mem_pool_destroy(src);
+		return;
+	}
+	if (src->slabs != NULL) {
+		merge_pool_slab_t *tail = src->slabs;
+		while (tail->next != NULL)
+			tail = tail->next;
+		tail->next = dst->slabs;
+		dst->slabs = src->slabs;
+		src->slabs = NULL;
+	}
+	for (i = 0; i < MERGE_POOL_NUM_CLASSES; i++) {
+		if (src->free_list[i] != NULL) {
+			*(void **)src->free_tail[i] = dst->free_list[i];
+			if (dst->free_list[i] == NULL)
+				dst->free_tail[i] = src->free_tail[i];
+			dst->free_list[i] = src->free_list[i];
+			src->free_list[i] = NULL;
+			src->free_tail[i] = NULL;
+		}
+		if (src->blocks_left[i] > 0) {
+			if (dst->blocks_left[i] == 0) {
+				dst->next_block[i] = src->next_block[i];
+				dst->blocks_left[i] = src->blocks_left[i];
+			}
+			else {
+				size_t block_bytes =
+					(size_t)merge_pool_class_words[i] *
+					sizeof(uint32);
+				uint8 *p = src->next_block[i];
+				size_t rem = src->blocks_left[i];
+				while (rem--) {
+					merge_mem_free_class(dst,
+							(uint32 *)p, i);
+					p += block_bytes;
+				}
+			}
+			src->next_block[i] = NULL;
+			src->blocks_left[i] = 0;
+		}
+	}
+	dst->slab_bytes += src->slab_bytes;
+	dst->external_bytes += src->external_bytes;
+	free(src);
 }
 
 size_t merge_mem_pool_bytes(const merge_mem_pool_t *pool) {
@@ -108,13 +170,16 @@ uint32 *merge_mem_alloc(merge_mem_pool_t *pool, uint32 words) {
 	if (pool->free_list[idx] != NULL) {
 		p = pool->free_list[idx];
 		pool->free_list[idx] = *(void **)p;
+		if (pool->free_list[idx] == NULL)
+			pool->free_tail[idx] = NULL;
 		return (uint32 *)p;
 	}
 
 	{
 		size_t block_bytes = (size_t)class_words * sizeof(uint32);
 		if (pool->blocks_left[idx] == 0) {
-			size_t slab_bytes = MERGE_POOL_SLAB_BYTES;
+			size_t slab_bytes = pool->slab_size ?
+					pool->slab_size : MERGE_POOL_SLAB_BYTES;
 			size_t nblocks;
 			uint8 *mem;
 			merge_pool_slab_t *slab;
@@ -311,7 +376,7 @@ void merge_aux_free(merge_aux_t *aux) {
 	aux->relsets_alloc = 0;
 }
 
-static void merge_aux_reserve(merge_aux_t *aux, uint32 needed) {
+void merge_aux_reserve(merge_aux_t *aux, uint32 needed) {
 	uint64 grown;
 	uint32 new_alloc;
 

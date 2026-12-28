@@ -391,6 +391,7 @@ void filter_merge_2way(msieve_obj *obj, filter_t *filter,
 		curr_relset->num_relations = num_tmp_relation;
 		curr_relset->num_small_ideals = num_small_ideal;
 		curr_relset->num_large_ideals = num_tmp_ideal;
+		curr_relset->num_active_ideals = 0;
 
 		/* sort the relation numbers in ascending order
 		   (the ideal list is already ordered), then store */
