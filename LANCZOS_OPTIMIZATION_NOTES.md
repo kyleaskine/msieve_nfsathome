@@ -3302,3 +3302,49 @@ copied with 0.12 ms/iter exposed wait):
 | `fwd_dense` + `tr_dense` + memsets | 6.71 ms | 6.64 ms | -0.07 ms |
 | **Profiled iter total** | **227.34 ms (559.7 dims/s)** | **219.49 ms (579.7 dims/s)** | **+3.6% (-7.85 ms)** |
 | **`bench_la.sh` measured** | **556.4 dims/s (14h53m)** | **584.9 dims/s (14h09m)** | **+5.1% (-44m)** |
+
+## 2026-12-27: `colbits_snap` A/B on 25M Resident (Synthetic) vs. 36.29M Streamed (Real C197)
+
+Two A/B benchmarks on the RTX 5070 (`VBITS=128`, `single_copy=1 colbits=1
+rowbits=1`) gave opposite results for `colbits_snap=0.15` vs. `colbits_snap=0`,
+explaining when power-of-two width snapping actually helps vs. hurts:
+
+### 1. Synthetic 25M TD-130 (100% resident, uniform column weights)
+
+| Setting | Blocks | Col widths | Sparse GPU MB | **dims/sec** | Delta |
+|---|---:|---|---:|---:|---:|
+| Default (`colbits_snap=0`, resident skips snap) | 24 (`block_nnz=117.8M`) | 20..21-bit | 7,334 MB | 713.4 | baseline |
+| `block_nnz=90M` | 32 | 17..20-bit | 7,141 MB | 719.5 | +0.9% |
+| **`colbits_snap=0.15` (forced)** | **25** | **20-bit exact (`<= 2^20`)** | **7,126 MB** | **747.3** | **+4.8%** |
+| `block_nnz=180M` | 16 | 21-bit | — | 421.5 | -40.9% (L2 cliff) |
+| `block_nnz=240M` | 12 | 21-bit | — | 310.7 | -56.4% (L2 cliff) |
+
+On the uniform-weight synthetic matrix, nearly every unsnapped block landed just
+above `2^20` columns (`> 16 MiB` atomic working set in `scatter`), so snapping
+pulled them back under Blackwell's 16 MiB L2 cliff at the cost of only one extra
+400 MB output-vector pass.
+
+### 2. Real C197 36.29M (`36,287,104 x 36,287,281`, 4.435B sparse nnz, 122.2/col, streamed, `host_check=1`)
+
+Measured with `bench_la.sh -T 90 -W 20` (`11,015 MB` free, `7,139 MB` sparse
+budget, `1,536 MB` WDDM margin, `block_nnz=118.4M`, `2 x 316 MB` staging
+buffers):
+
+| Setting | Blocks (streamed) | Col widths | Host / GPU MB | Copies / iter | **dims/sec** | **Full-run ETA** |
+|---|---:|---|---:|---:|---:|---:|
+| `colbits_snap=0.15` (default) | 36 (20 str, 18 snapped) | 20..21-bit | 5,842 / 5,293 | 10,480 MiB (36) | 444.7 | 22h40m (`286.1 ms/iter`) |
+| **`colbits_snap=0`** | **35 (20 str)** | **19..21-bit** | **6,078 / 5,284** | **11,074 MiB (36)** | **458.2 (+3.0%)** | **22h00m (`277.7 ms/iter`)** |
+
+**Takeaway:**
+- On a real skewed-weight matrix at 36.29M rows, dense early blocks already fit
+  under `2^20` columns; snapping trimmed 18 mid/tail blocks (`227.1 MiB` saved)
+  but added 1 extra forward block (`36` vs. `35`) without reducing the streamed
+  block count (`20` streamed, `36` uploads/iter in both).
+- On PCIe Gen5, `11,074 MiB/iter` (`39.9 GiB/s` effective) stayed hidden behind
+  SpMV, so saving `595 MiB/iter` of transfers saved no wall time while the extra
+  block added `+8.4 ms/iter` of extra `581 MB` vector traffic.
+- The current byte-only heuristic (`snap_s < base_s`) does not model either the
+  extra-block vector cost or L2 `scatter` fit. Before changing the default, more
+  real matrices near the resident/streamed boundary (where snapping either keeps
+  the matrix 100% resident or cuts the streamed block count) should be timed; for
+  large PCIe-hidden streamed runs on 5070, `colbits_snap=0` was 3.0% faster.
