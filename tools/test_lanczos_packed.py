@@ -229,40 +229,75 @@ def main():
     assert "no row compression will be used" in skipped, skipped
 
     # Power-of-two block widths (colbits_snap): ~33.7k-column greedy
-    # blocks snap to 2^15. Default skips snapping when resident, snaps
-    # automatically when streaming, explicit colbits_snap=0.15 snaps even
-    # when resident, and colbits_snap=0 turns it off while streaming.
+    # blocks snap to 2^15. Default is off (colbits_snap=0) for both
+    # resident and already-streamable runs (automatic rescue only triggers
+    # when snapping keeps a borderline matrix resident or rescues an
+    # unstreamable plan); explicit colbits_snap=0.15 snaps forward blocks
+    # in both single-copy and two-copy modes, and reports cleanly when no
+    # block qualifies.
     snap_nnz = 1330000
     snap_res_default = run(
         binary, case("colbits-snap-resident-default"),
         "single_copy=1 colbits=1 rowbits=1 tile_index=1 host_check=1",
         block_nnz=snap_nnz, expect_transfers=False, expect_all_rowbits=True)
-    assert "skipping power-of-two block snapping" in snap_res_default, snap_res_default
+    assert "power-of-two block widths off (colbits_snap=0)" in snap_res_default, snap_res_default
+    snap_str_default = run(
+        binary, case("colbits-snap-streamed-default"),
+        "single_copy=1 colbits=1 rowbits=1 tile_index=1 "
+        "stream_frac=0.8 stream_slots=2",
+        block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
+    assert "power-of-two block widths off (colbits_snap=0)" in snap_str_default, snap_str_default
     snap_explicit = run(
         binary, case("colbits-snap-explicit"),
         "single_copy=1 colbits=1 rowbits=1 tile_index=1 host_check=1 colbits_snap=0.15",
         block_nnz=snap_nnz, expect_transfers=False, expect_all_rowbits=True)
     m = re.search(r"colbits: (\d+)/(\d+) forward blocks snapped", snap_explicit)
     assert m and 0 < int(m[1]) <= int(m[2]), snap_explicit
+    snap_noqual = run(
+        binary, case("colbits-snap-no-qualify"),
+        "single_copy=1 colbits=1 rowbits=1 tile_index=1 host_check=1 colbits_snap=0.15",
+        block_nnz=1000000, expect_transfers=False, expect_all_rowbits=True)
+    assert "requested, but no forward block qualified for snapping" in snap_noqual, snap_noqual
     snap_two = run(
         binary, case("colbits-snap-two-copy"),
         "single_copy=0 colbits=1 rowbits=1 tile_index=1 host_check=1 "
-        "stream_frac=1.0 stream_slots=2",
+        "stream_frac=1.0 stream_slots=2 colbits_snap=0.15",
         block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
     m2 = re.search(r"colbits: (\d+)/(\d+) forward blocks snapped", snap_two)
     assert m2 and 0 < int(m2[1]) <= int(m2[2]), snap_two
-    snap_guard = run(
-        binary, case("colbits-snap-streamed-guard"),
-        "single_copy=0 colbits=1 rowbits=1 tile_index=1 host_check=1 "
-        "stream_frac=0.5 stream_slots=2",
-        block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
-    assert "would not reduce streamed bytes" in snap_guard, snap_guard
     unsnapped = run(
         binary, case("colbits-snap-off"),
         "single_copy=1 colbits=1 rowbits=1 tile_index=1 "
         "stream_frac=0.8 stream_slots=2 colbits_snap=0",
         block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
     assert "power-of-two block widths off (colbits_snap=0)" in unsnapped, unsnapped
+
+    # Automatic fit rescue (COLBITS_SNAP_RESCUE = 0.15): when colbits_snap= is
+    # omitted, snapping rescues both a borderline resident fit and an
+    # unstreamable budget, while explicit colbits_snap=0 suppresses the rescue.
+    # The exact integer-MiB max_gpu_mem boundaries depend on vector size (VBITS).
+    vbits_m = re.search(r"using VBITS=(\d+)", snap_res_default)
+    if vbits_m and int(vbits_m[1]) == 128:
+        rescue_res = run(
+            binary, case("colbits-snap-rescue-resident"),
+            "single_copy=1 colbits=1 rowbits=1 tile_index=1 host_check=0 "
+            "max_gpu_mem=22",
+            block_nnz=snap_nnz, expect_transfers=False, expect_all_rowbits=True)
+        assert "fit rescue to stay resident" in rescue_res, rescue_res
+        rescue_str = run(
+            binary, case("colbits-snap-rescue-stream"),
+            "single_copy=1 colbits=1 rowbits=1 tile_index=1 host_check=1 "
+            "max_gpu_mem=18",
+            block_nnz=snap_nnz, expect_transfers=True, expect_all_rowbits=True)
+        assert "fit rescue to stream" in rescue_str, rescue_str
+        rescue_off = run(
+            binary, case("colbits-snap-rescue-suppressed"),
+            "single_copy=1 colbits=1 rowbits=1 tile_index=1 host_check=1 "
+            "max_gpu_mem=18 colbits_snap=0",
+            block_nnz=snap_nnz, expect_transfers=False, expect_all_rowbits=True)
+        assert "power-of-two block widths off (colbits_snap=0)" in rescue_off, rescue_off
+        assert "cannot stream the matrix" in rescue_off, rescue_off
+        assert "colbits_snap=0.15 may help" in rescue_off, rescue_off
     print("PASS all packed Lanczos integration checks", flush=True)
 
 

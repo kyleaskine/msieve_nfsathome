@@ -3348,3 +3348,32 @@ buffers):
   real matrices near the resident/streamed boundary (where snapping either keeps
   the matrix 100% resident or cuts the streamed block count) should be timed; for
   large PCIe-hidden streamed runs on 5070, `colbits_snap=0` was 3.0% faster.
+
+### 3. Real 15.35M (`15,349,054 x 15,349,230`, 1.799B sparse nnz, 117.2/col, `TD=125`)
+
+Measured with `bench_la.sh -T 60 -W 15` on an idle RTX 5070 (`VBITS=128`,
+`single_copy=1`, `block_nnz=112.6M`, `1,639 MB` vectors):
+
+| Regime / Setting | Blocks (streamed) | Col widths | Sparse GPU / Host MB | Copies / iter | **dims/sec** | ETA |
+|---|---:|---|---:|---:|---:|---|
+| Resident: `colbits=1 rowbits=1 colbits_snap=0` | 15 (0 str) | 19..21-bit | 4,278 / 0 | 0 | **1,351.6** | **3h08m** (`94.1 ms/iter`) |
+| Resident: `rowbits=1` only | 15 (0 str) | 32-bit | 6,524 / 0 | 0 | 1,349.8 (-0.1%) | 3h09m (`94.3 ms/iter`) |
+| Resident: `colbits=1 rowbits=1 colbits_snap=0.15` | 15 (0 str, 5 snapped) | 20..21-bit | 4,220 / 0 (`-58.5 MiB`) | 0 | 1,329.4 (-1.6%) | 3h12m (`95.7 ms/iter`) |
+| Boundary (`max_gpu_mem=5915`): `colbits_snap=0.15` | 15 (3 str, 5 snapped) | 20..21-bit | 3,960 / 829 | 569 MiB (2) | 1,328.2 (-1.7%) | 3h12m (`95.8 ms/iter`) |
+
+*(An earlier run during background YouTube decode showed the same relative gap:
+`1,256.8` vs `1,240.0` = `-1.3%` for `0.15` vs `0`. Notice also that boundary
+`snap=0.15` with 2 uploads/iter ran at `1,328.2`, identical to resident
+`snap=0.15` at `1,329.4` — confirming PCIe Gen5 completely hides light
+streaming on the 5070.)*
+
+**Combined conclusion across all real tests:**
+- On **both** real skewed-weight matrices tested cleanly (15.35M resident:
+  `-1.6%`, even with the exact same `15` blocks; 36.29M C197 streamed: `-3.0%`,
+  adding a 36th block with the same `20` streamed blocks), `colbits_snap=0.15`
+  was slower than `colbits_snap=0`. The earlier `+4.8%` win on 25M synthetic was
+  an artifact of uniform column weights putting every block right past `2^20`.
+- On a PCIe Gen5 5070, `colbits_snap=0` is the better default; snapping only
+  saves VRAM (`~1.4–2.1%`), which is useful only when it keeps a matrix from
+  running out of GPU memory (or on a PCIe-limited host where cutting streamed
+  blocks/bytes outweighs the extra block / wider-tail cost).

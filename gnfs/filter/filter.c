@@ -562,9 +562,17 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 			while (num_densities < MAX_TARGET_DENSITIES) {
 				double d = strtod(p, &endptr);
 				if (endptr == p) break;
+				if (!(d > 0)) {
+					logprintf(obj, "error: target_density must be positive (got %.2f)\n", d);
+					exit(-1);
+				}
 				target_densities[num_densities++] = d;
 				if (*endptr != ',') break;
 				p = endptr + 1;
+			}
+			if (num_densities == 0) {
+				logprintf(obj, "error: target_density requires at least one positive number\n");
+				exit(-1);
 			}
 			/* sort numerically (insertion sort) */
 			for (di = 1; di < num_densities; di++) {
@@ -696,6 +704,11 @@ uint32 nfs_filter_relations(msieve_obj *obj, mpz_t n) {
 			}
 			goto merge_done;
 		}
+	}
+
+	if (num_densities == 0) {
+		logprintf(obj, "using default target matrix density %.1f\n",
+				DEFAULT_TARGET_DENSITY);
 	}
 
 	/* with a scratch directory configured, work from a local

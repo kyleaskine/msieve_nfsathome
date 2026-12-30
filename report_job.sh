@@ -178,21 +178,51 @@ eval "$(awk '
         }
         # Ordinary single-density job: filtering logs it, before the LA run.
         if (!dens) {
-            for (i = n; i >= 1; i--)
-                if (line[i] ~ /target matrix density to [0-9.]+/) {
-                    match(line[i], /to [0-9.]+/); dens = fnum(substr(line[i], RSTART, RLENGTH)); break
+            for (i = start; i >= 1; i--)
+                if (line[i] ~ /target matrix density (to )?[0-9.]+/) {
+                    match(line[i], /density (to )?[0-9.]+/); dens = fnum(substr(line[i], RSTART, RLENGTH)); break
                 }
+            if (!dens) {
+                for (i = n; i > start; i--)
+                    if (line[i] ~ /target matrix density (to )?[0-9.]+/) {
+                        match(line[i], /density (to )?[0-9.]+/); dens = fnum(substr(line[i], RSTART, RLENGTH)); break
+                    }
+            }
         }
         # Last resort: the highest density the merge attempted, which is not
         # necessarily the one the matrix was built at -- flag it as a guess.
         # Older builds log "trying target density N" per density; since the
         # shared multi-density merge, "writing cycles for target density N".
         if (!dens) {
-            for (i = n; i >= 1; i--)
+            for (i = start; i >= 1; i--)
                 if (line[i] ~ /(trying|cycles for) target density [0-9.]+/) {
                     match(line[i], /density [0-9.]+/); dens = fnum(substr(line[i], RSTART, RLENGTH))
                     guess = 1; break
                 }
+            if (!dens) {
+                for (i = n; i > start; i--)
+                    if (line[i] ~ /(trying|cycles for) target density [0-9.]+/) {
+                        match(line[i], /density [0-9.]+/); dens = fnum(substr(line[i], RSTART, RLENGTH))
+                        guess = 1; break
+                    }
+            }
+        }
+        # Default single-density runs on older builds never logged target_density;
+        # fall back to the achieved average cycle weight from finish_cycles()
+        # and flag it as derived so the operator can verify it.
+        if (!dens) {
+            for (i = start; i >= 1; i--)
+                if (line[i] ~ /weight of [0-9]+ cycles is about [0-9]+ \([0-9.]+\/cycle\)/) {
+                    match(line[i], /\([0-9.]+\/cycle\)/); dens = fnum(substr(line[i], RSTART, RLENGTH))
+                    derived = 1; break
+                }
+            if (!dens) {
+                for (i = n; i > start; i--)
+                    if (line[i] ~ /weight of [0-9]+ cycles is about [0-9]+ \([0-9.]+\/cycle\)/) {
+                        match(line[i], /\([0-9.]+\/cycle\)/); dens = fnum(substr(line[i], RSTART, RLENGTH))
+                        derived = 1; break
+                    }
+            }
         }
         # A target the merge could not reach got the densest cycles it could
         # make (since 2026-12-02): "target density N is out of reach: ...
@@ -248,8 +278,8 @@ eval "$(awk '
         }
         gsub(/\n/, "\\n", f); gsub(/"/, "", f)
 
-        printf "TOTAL=%d\nUNIQ=%d\nROWS=%d\nDENS=%d\nLANTIME=%d\nGPU=\"%s\"\nFACTORS=\"%s\"\nDENS_GUESS=%d\nCOMPOSITE=%d\n",
-               total, uniq, rows, dens, lt, gpu, f, guess, composite
+        printf "TOTAL=%d\nUNIQ=%d\nROWS=%d\nDENS=%d\nLANTIME=%d\nGPU=\"%s\"\nFACTORS=\"%s\"\nDENS_GUESS=%d\nDENS_DERIVED=%d\nCOMPOSITE=%d\n",
+               total, uniq, rows, dens, lt, gpu, f, guess, derived, composite
     }
 ' "$LOG")"
 
@@ -275,6 +305,7 @@ done
 [ -z "$GPU" ] && { echo "warning: no 'using GPU' line in the log (CPU or MPI run?) -- use -g" >&2; warn=1; }
 [ -z "$FACTORS" ] && { echo "warning: no factors found -- did -nc3 finish?" >&2; warn=1; }
 [ "$DENS_GUESS" -eq 1 ] && { echo "warning: TD=$DENS is the last density tried, not necessarily the one used" >&2; warn=1; }
+[ "$DENS_DERIVED" -eq 1 ] && { echo "warning: TD=$DENS was inferred from achieved cycle weight (no target_density line in log)" >&2; warn=1; }
 [ "$COMPOSITE" -eq 1 ] && { echo "warning: a composite (c) cofactor is in the output -- NOT fully factored" >&2; warn=1; }
 
 # ---- pastebin -------------------------------------------------------------

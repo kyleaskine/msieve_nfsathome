@@ -646,8 +646,14 @@ static int nc2_flag(const msieve_obj *obj, const char *name) {
 	return -1;
 }
 
-/* default for colbits_snap=F (see snap_forward_block) */
-#define COLBITS_SNAP_DEFAULT 0.15
+/* default for colbits_snap=F (see snap_forward_block): 0 (off) for normal
+   runs since real matrices on RTX 5070 (15.35M resident -1.6%, 36.29M
+   streamed -3.0%) ran faster unsnapped. When colbits_snap= is not given
+   explicitly, COLBITS_SNAP_RESCUE is still tried automatically as a fit
+   rescue if snapping keeps a borderline matrix resident or makes an
+   unstreamable matrix streamable. */
+#define COLBITS_SNAP_DEFAULT 0.0
+#define COLBITS_SNAP_RESCUE  0.15
 
 static double nc2_colbits_snap(msieve_obj *obj, uint32 *given) {
 
@@ -1330,9 +1336,7 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 	size_t margin = gpu_under_wddm(d) ? STREAM_MARGIN_WDDM :
 						STREAM_MARGIN;
 	uint32 limited = 0;
-	uint32 snap_given = 0, snap_skipped_resident = 0;
-	uint32 snap_skipped_streamed = 0;
-	size_t base_streamed = 0, snap_streamed = 0;
+	uint32 snap_given = 0, snap_rescued = 0;
 	double snap_frac = 0;
 	const char *tmp;
 
@@ -1366,13 +1370,13 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 		plan->rowbits = 0;
 	}
 
-	/* power-of-two block widths for colbits. By default (when
-	   colbits_snap is not given explicitly), plan without snapping
-	   first and only snap when the unsnapped matrix would stream
-	   (which also allows a borderline matrix to fit resident once
-	   snapped). If both plans still stream, keep the snapped layout
-	   only when it actually reduces streamed bytes — otherwise a
-	   discrete block-packing step can leave more bytes on the host. */
+	/* power-of-two block widths for colbits. Default is off
+	   (COLBITS_SNAP_DEFAULT = 0.0) for speed; explicit
+	   colbits_snap=F > 0 applies unconditionally. When colbits_snap
+	   is not given explicitly, COLBITS_SNAP_RESCUE is still tried as
+	   a fit rescue if the unsnapped plan would spill out of resident
+	   VRAM (and snapping fits resident) or cannot be streamed at all
+	   (and snapping makes it streamable). */
 
 	snap_frac = nc2_colbits_snap(obj, &snap_given);
 	if (!plan->colbits) {
@@ -1418,14 +1422,16 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 		plan_trans_blocks(p, plan);
 
 	fit_cost = plan_fit_cost(plan);
-	if (snap_frac > 0 && !snap_given) {
-		if (d->use_cudamanaged ||
-		    (plan->frac == 0 && fit_cost <= avail)) {
-			snap_skipped_resident = 1;
-		}
-		else {
+	if (plan->colbits && !snap_given && !d->use_cudamanaged &&
+	    (plan->frac > 0 || fit_cost > avail)) {
+		size_t base_s = 0;
+		uint32 base_m = try_streamed_bytes(plan, &base_s);
+		int need_resident_rescue = (plan->frac == 0 && fit_cost > avail);
+		int need_stream_rescue = (base_m == 0);
+
+		if (need_resident_rescue || need_stream_rescue) {
 			block_plan_t snapped;
-			int use_snapped = 1;
+			int use_snapped = 0;
 
 			memset(&snapped, 0, sizeof(snapped));
 			snapped.budget = plan->budget;
@@ -1435,7 +1441,7 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 			snapped.colbits = plan->colbits;
 			snapped.rowbits = plan->rowbits;
 			snapped.tile_index = plan->tile_index;
-			snapped.snap_frac = snap_frac;
+			snapped.snap_frac = COLBITS_SNAP_RESCUE;
 
 			plan_forward_blocks(p, &snapped);
 			for (i = plan->num_forward; i < plan->num_blocks; i++)
@@ -1446,22 +1452,15 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 			if (snapped.snapped > 0) {
 				size_t snap_fit = plan_fit_cost(&snapped);
 
-				if (!(snapped.frac == 0 && snap_fit <= avail)) {
-					size_t base_s = 0, snap_s = 0;
-					uint32 base_m = try_streamed_bytes(
-							plan, &base_s);
-					uint32 snap_m = try_streamed_bytes(
-							&snapped, &snap_s);
-
-					if (base_m > 0 && snap_m == 0) {
-						use_snapped = 0;
-						snap_skipped_streamed = 2;
-					}
-					else if (base_m > 0 && snap_s >= base_s) {
-						use_snapped = 0;
-						snap_skipped_streamed = 1;
-						base_streamed = base_s;
-						snap_streamed = snap_s;
+				if (need_resident_rescue && snap_fit <= avail) {
+					use_snapped = 1;
+					snap_rescued = 1;
+				}
+				else if (need_stream_rescue) {
+					size_t snap_s = 0;
+					if (try_streamed_bytes(&snapped, &snap_s) > 0) {
+						use_snapped = 1;
+						snap_rescued = 2;
 					}
 				}
 			}
@@ -1480,29 +1479,27 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 	if (plan->colbits && plan->num_forward > 0) {
 		uint32 last = plan->num_forward - 1;
 
-		if (plan->snap_frac > 0)
+		if (plan->snap_frac > 0 && plan->snapped > 0) {
+			const char *reason = (snap_rescued == 1) ?
+				", fit rescue to stay resident" :
+				(snap_rescued == 2) ?
+				", fit rescue to stream" : "";
 			logprintf(obj, "colbits: %u/%u forward blocks snapped "
 				"to power-of-two widths (colbits_snap=%.2f, "
-				"%.1f MiB saved); last block %u columns "
+				"%.1f MiB saved%s); last block %u columns "
 				"at %u bits\n", plan->snapped, plan->num_forward,
 				plan->snap_frac, plan->snap_saved / 1048576,
-				plan->size[last], plan->col_bits[last]);
-		else if (snap_skipped_resident)
-			logprintf(obj, "colbits: matrix fits on the GPU; "
-				"skipping power-of-two block snapping\n");
-		else if (snap_skipped_streamed == 1)
-			logprintf(obj, "colbits: power-of-two block snapping "
-				"would not reduce streamed bytes (%.0f vs %.0f "
-				"MB); keeping unsnapped blocks\n",
-				(double)snap_streamed / 1048576,
-				(double)base_streamed / 1048576);
-		else if (snap_skipped_streamed == 2)
-			logprintf(obj, "colbits: snapped blocks did not fit "
-				"the streaming budget; keeping unsnapped "
-				"blocks\n");
-		else
+				reason, plan->size[last], plan->col_bits[last]);
+		}
+		else if (plan->snap_frac > 0) {
+			logprintf(obj, "colbits: colbits_snap=%.2f requested, "
+				"but no forward block qualified for snapping\n",
+				plan->snap_frac);
+		}
+		else {
 			logprintf(obj, "colbits: power-of-two block widths "
 				"off (colbits_snap=0)\n");
+		}
 	}
 
 	/* in auto mode the engine picks a kernel per gather block; log the
@@ -1594,7 +1591,8 @@ static void plan_matrix(msieve_obj *obj, packed_matrix_t *p,
 	plan->streamed = (uint8 *)xmalloc(plan->num_blocks);
 	if (choose_streamed(plan) == 0) {
 		logprintf(obj, "warning: cannot stream the matrix within "
-				"%.0f MB (a smaller block_nnz may help); "
+				"%.0f MB (a smaller block_nnz or "
+				"colbits_snap=0.15 may help); "
 				"trying to load all of it onto the card\n",
 				(double)plan->budget / 1048576);
 		free(plan->streamed);
